@@ -277,7 +277,13 @@ impl<'a> Iterator for SectionIterator<'a> {
                     };
                     Some(Ok((section, data)))
                 }
-                Err(e) => Some(Err(e)),
+                Err(e) => {
+                    // The header's section count is attacker controlled and not checked
+                    // against the data length: stop after the first error instead of
+                    // yielding up to `nsects` (u32) further errors.
+                    self.idx = self.count;
+                    Some(Err(e))
+                }
             }
         }
     }
@@ -603,5 +609,26 @@ impl<'a> Segments<'a> {
     // thanks to SpaceManic for figuring out the 'b lifetimes here :)
     pub fn sections<'b>(&'b self) -> Box<dyn Iterator<Item = SectionIterator<'a>> + 'b> {
         Box::new(self.segments.iter().map(|segment| segment.into_iter()))
+    }
+}
+
+#[cfg(test)]
+mod section_iter_tests {
+    use super::*;
+
+    #[test]
+    fn section_iterator_stops_after_first_error() {
+        // 4 bytes of data, but the segment claims u32::MAX / 2 sections.
+        let data = [0u8; 4];
+        let it = SectionIterator {
+            data: &data,
+            count: 0x0600_0000,
+            offset: 0,
+            idx: 0,
+            ctx: Default::default(),
+        };
+        let items: Vec<_> = it.collect();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_err());
     }
 }

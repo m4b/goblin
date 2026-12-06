@@ -69,7 +69,10 @@ fn get_libgoblin_rlib() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
     find_file(&target, "libgoblin.rlib", 4).unwrap_or_else(|| {
-        panic!("libgoblin.rlib not found from {:?} or under {:?}", me, target)
+        panic!(
+            "libgoblin.rlib not found from {:?} or under {:?}",
+            me, target
+        )
     })
 }
 

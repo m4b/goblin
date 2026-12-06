@@ -10,6 +10,7 @@ jobs:
     name: Test
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         build: [MSRV, stable, macos, win32, win64]
         include:
@@ -24,7 +25,8 @@ jobs:
             rust: stable
           - build: win32
             os: windows-latest
-            rust: stable-i686-msvc
+            rust: stable-x86_64-msvc
+            target: i686-pc-windows-msvc
           - build: win64
             os: windows-latest
             rust: stable-x86_64-msvc
@@ -45,6 +47,11 @@ jobs:
         export PATH="$HOME/.cargo/bin:$PATH"
         rustup override set ${{ matrix.rust }}
         echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+        # rustup no longer ships an i686 Windows host toolchain: build 32-bit as a target of the x86_64 host
+        if [ -n "${{ matrix.target }}" ]; then
+          rustup target add ${{ matrix.target }}
+          echo "CARGO_BUILD_TARGET=${{ matrix.target }}" >> $GITHUB_ENV
+        fi
     - name: rustfmt
       shell: bash
       if: runner.os == 'Linux' && matrix.rust == 'stable'

@@ -55,11 +55,37 @@ fn parse_archive() {
 }
 
 fn get_libgoblin_rlib() -> PathBuf {
-    // this test lies in `target/<target-triple>/<profile>/deps/`
+    // The test binary lives in `<build dir>/.../deps/`. Older cargo puts the final
+    // `libgoblin.rlib` next to `deps/`; newer cargo may lay the build directory out
+    // differently, so look in every ancestor and then below the target directory.
     let me = env::current_exe().unwrap();
-    // back to `<profile>` folder
-    let artifact_dir = me.ancestors().nth(2).unwrap();
-    artifact_dir.join("libgoblin.rlib")
+    for dir in me.ancestors().skip(1) {
+        let candidate = dir.join("libgoblin.rlib");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    let target = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    find_file(&target, "libgoblin.rlib", 4).unwrap_or_else(|| {
+        panic!("libgoblin.rlib not found from {:?} or under {:?}", me, target)
+    })
+}
+
+fn find_file(dir: &std::path::Path, name: &str, depth: usize) -> Option<PathBuf> {
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.file_name().map_or(false, |n| n == name) {
+            return Some(path);
+        }
+        if depth > 0 && path.is_dir() {
+            if let Some(found) = find_file(&path, name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 // Cannot run this on Windows because *.rlib type on Windows is unknown

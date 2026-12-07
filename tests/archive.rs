@@ -92,8 +92,8 @@ fn find_file(dir: &std::path::Path, name: &str, depth: usize) -> Option<PathBuf>
 }
 
 // Cannot run this on Windows because *.rlib type on Windows is unknown
-// this test fails everywhere now on recent rustc's, rust changed layout of dir, so disable for now
-#[should_panic]
+#[cfg(not(windows))]
+#[test]
 fn parse_self() {
     let path = get_libgoblin_rlib();
     let buffer = fs::read(path).expect("run `cargo build` first?");

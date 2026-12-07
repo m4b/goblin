@@ -588,9 +588,8 @@ impl Iterator for UnwindCodeIterator<'_> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         let upper = (self.bytes.len() - self.offset) / UNWIND_CODE_SIZE;
-        // the largest codes take up three slots
-        let lower = (upper + 3 - (upper % 3)) / 3;
-        (lower, Some(upper))
+        // a parse error ends the iteration, so only one more item is certain
+        (upper.min(1), Some(upper))
     }
 }
 
@@ -2423,13 +2422,20 @@ mod tests {
             &[0x01, 0x04, 0x01, 0x00, 0x04, 0x01],
             // UWOP_ALLOC_SMALL, then unknown op code 11
             &[0x01, 0x04, 0x02, 0x00, 0x04, 0x62, 0x02, 0x0B],
+            // Unknown op code 11, then five unread slots
+            &[
+                0x01, 0x04, 0x06, 0x00, 0x04, 0x0B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
         ];
         for bytes in BYTES {
             let unwind_info = UnwindInfo::parse(bytes, 0).unwrap();
             let mut codes = unwind_info.unwind_codes();
+            let (lower, upper) = codes.size_hint();
             let results = codes.by_ref().take(8).collect::<Vec<_>>();
+            assert!(lower <= results.len() && Some(results.len()) <= upper);
             assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
             assert!(results.last().unwrap().is_err());
+            assert_eq!(codes.size_hint(), (0, Some(0)));
             assert!(codes.next().is_none());
         }
     }

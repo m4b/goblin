@@ -179,19 +179,6 @@ pub struct ExportTrie<'a> {
 }
 
 impl<'a> ExportTrie<'a> {
-    #[inline]
-    fn walk_nodes(
-        &self,
-        libs: &[&'a str],
-        branches: Vec<(String, usize)>,
-        acc: &mut Vec<Export<'a>>,
-    ) -> error::Result<()> {
-        for (symbol, next_node) in branches {
-            self.walk_trie(libs, symbol, next_node, acc)?;
-        }
-        Ok(())
-    }
-
     // current_symbol can be a str iiuc
     fn walk_branches(
         &self,
@@ -213,36 +200,52 @@ impl<'a> ExportTrie<'a> {
             // +1 for null terminator
             *offset = *offset + string.len() + 1;
             //println!("\t({}) string_len: {} offset: {:#x}", i, string.len(), *offset);
-            // value is relative to export trie base
-            let next_node = Uleb128::read(&self.data, offset)? as usize + self.location.start;
+            // value is relative to export trie base, and stays that way until walk_trie has
+            // bounds checked it. one that doesn't fit in usize is out of range anyway.
+            let next_node =
+                usize::try_from(Uleb128::read(&self.data, offset)?).unwrap_or(usize::MAX);
             //println!("\t({}) string: {} next_node: {:#x}", _i, key, next_node);
             branches.push((key, next_node));
         }
         Ok(branches)
     }
 
-    fn walk_trie(
-        &self,
-        libs: &[&'a str],
-        current_symbol: String,
-        start: usize,
-        exports: &mut Vec<Export<'a>>,
-    ) -> error::Result<()> {
-        if start < self.location.end {
+    fn walk_trie(&self, libs: &[&'a str], exports: &mut Vec<Export<'a>>) -> error::Result<()> {
+        let mut visited = vec![false; self.location.len()];
+        let mut stack = vec![(String::new(), 0)];
+        while let Some((current_symbol, node)) = stack.pop() {
+            if node >= self.location.len() {
+                continue;
+            }
+            let start = self.location.start + node;
+            if visited[node] {
+                return Err(error::Error::Malformed(format!(
+                    "export trie node at offset {:#x} visited twice",
+                    start
+                )));
+            }
+            visited[node] = true;
             let mut offset = start;
             let terminal_size = Uleb128::read(&self.data, &mut offset)?;
             // let mut input = String::new();
             // ::std::io::stdin().read_line(&mut input).unwrap();
             // println!("@ {:#x} node: {:#x} current_symbol: {}", start, terminal_size, current_symbol);
-            if terminal_size == 0 {
+            let branches = if terminal_size == 0 {
                 let nbranches = Uleb128::read(&self.data, &mut offset)? as usize;
                 //println!("\t@ {:#x} BRAN {}", *offset, nbranches);
-                let branches = self.walk_branches(nbranches, current_symbol, offset)?;
-                self.walk_nodes(libs, branches, exports)
+                self.walk_branches(nbranches, current_symbol, offset)?
             } else {
                 // terminal node, but the tricky part is that they can have children...
                 let pos = offset;
-                let children_start = &mut (pos + terminal_size as usize);
+                let children_start = &mut usize::try_from(terminal_size)
+                    .ok()
+                    .and_then(|size| pos.checked_add(size))
+                    .ok_or_else(|| {
+                        error::Error::Malformed(format!(
+                            "export trie terminal size {:#x} at offset {:#x} is out of range",
+                            terminal_size, start
+                        ))
+                    })?;
                 let nchildren = Uleb128::read(&self.data, children_start)? as usize;
                 let flags = Uleb128::read(&self.data, &mut offset)?;
                 //println!("\t@ {:#x} TERM {} flags: {:#x}", offset, nchildren, flags);
@@ -252,17 +255,15 @@ impl<'a> ExportTrie<'a> {
                 exports.push(export);
                 if nchildren == 0 {
                     // this branch is done
-                    Ok(())
+                    Vec::new()
                 } else {
                     // more branches to walk
-                    let branches =
-                        self.walk_branches(nchildren, current_symbol, *children_start)?;
-                    self.walk_nodes(libs, branches, exports)
+                    self.walk_branches(nchildren, current_symbol, *children_start)?
                 }
-            }
-        } else {
-            Ok(())
+            };
+            stack.extend(branches.into_iter().rev());
         }
+        Ok(())
     }
 
     fn new_impl(bytes: &'a [u8], start: usize, size: usize) -> Self {
@@ -286,10 +287,8 @@ impl<'a> ExportTrie<'a> {
 
     /// Walk the export trie for symbols exported by this binary, using the provided `libs` to resolve re-exports
     pub fn exports(&self, libs: &[&'a str]) -> error::Result<Vec<Export<'a>>> {
-        let offset = self.location.start;
-        let current_symbol = String::new();
         let mut exports = Vec::new();
-        self.walk_trie(libs, current_symbol, offset, &mut exports)?;
+        self.walk_trie(libs, &mut exports)?;
         Ok(exports)
     }
 
@@ -377,5 +376,95 @@ mod tests {
         // FIXME: it would have been nice if this were an `Err`.
         let exports = trie.exports(&[]).unwrap();
         assert_eq!(exports.len(), 0);
+    }
+
+    #[test]
+    fn export_trie_self_cycle() {
+        const EXPORTS: [u8; 4] = [0x00, 0x01, 0x00, 0x00];
+        let mut command = load_command::DyldInfoCommand::default();
+        command.export_size = EXPORTS.len() as u32;
+        let trie = ExportTrie::new(&EXPORTS, &command);
+        assert!(trie.exports(&[]).is_err());
+    }
+
+    #[test]
+    fn export_trie_huge_child_offset() {
+        // the trie starts at 4 so the base isn't 0, and its root has one branch to u64::MAX - 1.
+        // base + child used to overflow here. it's out of range, so it gets skipped.
+        const BYTES: [u8; 17] = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0x01,
+        ];
+        let command = load_command::DyldInfoCommand {
+            export_off: 4,
+            export_size: (BYTES.len() - 4) as u32,
+            ..Default::default()
+        };
+        let trie = ExportTrie::new(&BYTES, &command);
+        assert_eq!(trie.exports(&[]).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn export_trie_huge_terminal_size() {
+        // terminal_size of u64::MAX, so the children offset after it would overflow
+        const EXPORTS: [u8; 10] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        let command = load_command::DyldInfoCommand {
+            export_size: EXPORTS.len() as u32,
+            ..Default::default()
+        };
+        let trie = ExportTrie::new(&EXPORTS, &command);
+        assert!(trie.exports(&[]).is_err());
+    }
+
+    fn uleb128_len(mut value: usize) -> usize {
+        let mut len = 1;
+        while value >= 0x80 {
+            value >>= 7;
+            len += 1;
+        }
+        len
+    }
+
+    fn push_uleb128(bytes: &mut Vec<u8>, mut value: usize) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            bytes.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn export_trie_deep_chain() {
+        const DEPTH: usize = 100_000;
+        let mut bytes = Vec::new();
+        for _ in 0..DEPTH {
+            // terminal_size 0, one branch with an empty label, then the next node
+            let offset = bytes.len();
+            let mut len = 1;
+            let next = loop {
+                let next = offset + 3 + len;
+                if uleb128_len(next) == len {
+                    break next;
+                }
+                len += 1;
+            };
+            bytes.extend_from_slice(&[0x00, 0x01, 0x00]);
+            push_uleb128(&mut bytes, next);
+        }
+        // terminal node: terminal_size 2, flags 0, address 0, no children
+        bytes.extend_from_slice(&[0x02, 0x00, 0x00, 0x00]);
+        let mut command = load_command::DyldInfoCommand::default();
+        command.export_size = bytes.len() as u32;
+        let trie = ExportTrie::new(&bytes, &command);
+        let exports = trie.exports(&[]).unwrap();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].name, "");
+        assert_eq!(exports[0].offset, 0);
     }
 }

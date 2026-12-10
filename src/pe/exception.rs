@@ -874,7 +874,7 @@ impl<'a> ExceptionData<'a> {
             return Err(error::Error::from(scroll::Error::BadOffset(offset)));
         }
 
-        if size + offset > bytes.len() {
+        if offset.checked_add(size).is_none_or(|end| end > bytes.len()) {
             return Err(error::Error::Malformed(format!(
                 "invalid exception directory table size ({size}) or offset ({offset}) (total size: {})",
                 bytes.len()

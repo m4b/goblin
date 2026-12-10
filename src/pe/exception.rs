@@ -2556,7 +2556,7 @@ mod tests {
 
     #[test]
     fn parse_exception_data_with_perfect_size() {
-        let _ = ExceptionData::parse_with_opts(
+        let ed = ExceptionData::parse_with_opts(
             &[0u8; RUNTIME_FUNCTION_SIZE * 2],
             DataDirectory {
                 virtual_address: 0x00,
@@ -2570,6 +2570,8 @@ mod tests {
             },
         )
         .unwrap();
+
+        assert_eq!(ed.functions().count(), 2);
     }
 
     mod arm64 {

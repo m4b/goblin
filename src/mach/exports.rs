@@ -200,8 +200,10 @@ impl<'a> ExportTrie<'a> {
             // +1 for null terminator
             *offset = *offset + string.len() + 1;
             //println!("\t({}) string_len: {} offset: {:#x}", i, string.len(), *offset);
-            // value is relative to export trie base
-            let next_node = Uleb128::read(&self.data, offset)? as usize + self.location.start;
+            // value is relative to export trie base, and stays that way until walk_trie has
+            // bounds checked it. one that doesn't fit in usize is out of range anyway.
+            let next_node =
+                usize::try_from(Uleb128::read(&self.data, offset)?).unwrap_or(usize::MAX);
             //println!("\t({}) string: {} next_node: {:#x}", _i, key, next_node);
             branches.push((key, next_node));
         }
@@ -210,19 +212,19 @@ impl<'a> ExportTrie<'a> {
 
     fn walk_trie(&self, libs: &[&'a str], exports: &mut Vec<Export<'a>>) -> error::Result<()> {
         let mut visited = vec![false; self.location.len()];
-        let mut stack = vec![(String::new(), self.location.start)];
-        while let Some((current_symbol, start)) = stack.pop() {
-            if start >= self.location.end {
+        let mut stack = vec![(String::new(), 0)];
+        while let Some((current_symbol, node)) = stack.pop() {
+            if node >= self.location.len() {
                 continue;
             }
-            let index = start - self.location.start;
-            if visited[index] {
+            let start = self.location.start + node;
+            if visited[node] {
                 return Err(error::Error::Malformed(format!(
                     "export trie node at offset {:#x} visited twice",
                     start
                 )));
             }
-            visited[index] = true;
+            visited[node] = true;
             let mut offset = start;
             let terminal_size = Uleb128::read(&self.data, &mut offset)?;
             // let mut input = String::new();
@@ -235,7 +237,15 @@ impl<'a> ExportTrie<'a> {
             } else {
                 // terminal node, but the tricky part is that they can have children...
                 let pos = offset;
-                let children_start = &mut (pos + terminal_size as usize);
+                let children_start = &mut usize::try_from(terminal_size)
+                    .ok()
+                    .and_then(|size| pos.checked_add(size))
+                    .ok_or_else(|| {
+                        error::Error::Malformed(format!(
+                            "export trie terminal size {:#x} at offset {:#x} is out of range",
+                            terminal_size, start
+                        ))
+                    })?;
                 let nchildren = Uleb128::read(&self.data, children_start)? as usize;
                 let flags = Uleb128::read(&self.data, &mut offset)?;
                 //println!("\t@ {:#x} TERM {} flags: {:#x}", offset, nchildren, flags);
@@ -373,6 +383,35 @@ mod tests {
         const EXPORTS: [u8; 4] = [0x00, 0x01, 0x00, 0x00];
         let mut command = load_command::DyldInfoCommand::default();
         command.export_size = EXPORTS.len() as u32;
+        let trie = ExportTrie::new(&EXPORTS, &command);
+        assert!(trie.exports(&[]).is_err());
+    }
+
+    #[test]
+    fn export_trie_huge_child_offset() {
+        // the trie starts at 4 so the base isn't 0, and its root has one branch to u64::MAX - 1.
+        // base + child used to overflow here. it's out of range, so it gets skipped.
+        const BYTES: [u8; 17] = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0x01,
+        ];
+        let command = load_command::DyldInfoCommand {
+            export_off: 4,
+            export_size: (BYTES.len() - 4) as u32,
+            ..Default::default()
+        };
+        let trie = ExportTrie::new(&BYTES, &command);
+        assert_eq!(trie.exports(&[]).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn export_trie_huge_terminal_size() {
+        // terminal_size of u64::MAX, so the children offset after it would overflow
+        const EXPORTS: [u8; 10] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        let command = load_command::DyldInfoCommand {
+            export_size: EXPORTS.len() as u32,
+            ..Default::default()
+        };
         let trie = ExportTrie::new(&EXPORTS, &command);
         assert!(trie.exports(&[]).is_err());
     }

@@ -540,8 +540,9 @@ impl<'a> ResourceData<'a> {
     /// Returns a [`ResourceEntryIterator`] that can be used to iterate over
     /// the resource entries contained within this resource data.
     ///
-    /// If the entries are out of bounds, which [`Self::parse_with_opts`] only accepts in
-    /// permissive mode, the iterator is empty.
+    /// A malformed file can declare more entries than the resource data has room for. Strict
+    /// parsing rejects such a file with an error. Permissive parsing accepts it, but none of
+    /// its entries are read: this iterator is then empty, even if [`Self::count`] is not zero.
     pub fn entries(&self) -> ResourceEntryIterator<'a> {
         ResourceEntryIterator { data: self.data }
     }

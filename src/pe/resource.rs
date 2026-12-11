@@ -443,7 +443,7 @@ pub struct ResourceData<'a> {
     pub version_info: Option<VersionInfo<'a>>,
     /// Manifest data if present
     pub manifest_data: Option<ManifestData<'a>>,
-    /// The raw data of the resources.
+    /// The bytes of the root resource entries.
     data: &'a [u8],
 }
 
@@ -521,7 +521,7 @@ impl<'a> ResourceData<'a> {
 
         Ok(ResourceData {
             image_resource_directory,
-            data,
+            data: iterator_data,
             version_info,
             manifest_data,
         })
@@ -539,13 +539,11 @@ impl<'a> ResourceData<'a> {
     ///
     /// Returns a [`ResourceEntryIterator`] that can be used to iterate over
     /// the resource entries contained within this resource data.
+    ///
+    /// If the entries are out of bounds, which [`Self::parse_with_opts`] only accepts in
+    /// permissive mode, the iterator is empty.
     pub fn entries(&self) -> ResourceEntryIterator<'a> {
-        let offset = core::mem::size_of::<ImageResourceDirectory>();
-        let size = self.image_resource_directory.entries_size();
-        // Safety: Panic-free is guaranteed here by Self::parse_with_opts
-        ResourceEntryIterator {
-            data: &self.data[offset..offset + size],
-        }
+        ResourceEntryIterator { data: self.data }
     }
 }
 
@@ -1969,6 +1967,43 @@ mod tests {
     #[test]
     fn malformed_resource_tree() {
         assert!(crate::pe::PE::parse(MALFORMED_RESOURCE_TREE).is_err());
+    }
+
+    #[test]
+    fn permissive_entries_out_of_bounds() {
+        // An `ImageResourceDirectory` followed by room for a single entry
+        let mut bytes = [0u8; 16 + RESOURCE_ENTRY_SIZE];
+        let parse = |bytes: &[u8], size: u32, parse_mode| {
+            let dd = data_directories::DataDirectory {
+                virtual_address: 0,
+                size,
+            };
+            let opts = options::ParseOptions {
+                resolve_rva: false,
+                parse_mode,
+                ..Default::default()
+            };
+            ResourceData::parse_with_opts(bytes, dd, &[], 0, &opts)
+                .map(|res_data| res_data.entries().count())
+        };
+
+        // (number_of_id_entries, size of the data directory, number of entries yielded)
+        let test_cases = [
+            (1u16, 24, Some(1)),
+            // The second entry is past the end of the data directory
+            (2, 24, None),
+            // The data directory does not even cover the `ImageResourceDirectory`
+            (1, 8, None),
+        ];
+        for (number_of_id_entries, size, expected) in test_cases {
+            bytes
+                .pwrite_with(number_of_id_entries, 14, scroll::LE)
+                .unwrap();
+            let strict = parse(&bytes, size, options::ParseMode::Strict);
+            assert_eq!(strict.ok(), expected);
+            let permissive = parse(&bytes, size, options::ParseMode::Permissive);
+            assert_eq!(permissive.unwrap(), expected.unwrap_or(0));
+        }
     }
 
     #[test]

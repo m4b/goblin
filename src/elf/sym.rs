@@ -167,11 +167,12 @@ macro_rules! elf_sym_std_impl {
         use core::slice;
 
         impl Sym {
-            /// Checks whether this `Sym` has `STB_GLOBAL`/`STB_WEAK` bind and a `st_value` of 0
+            /// Checks whether this `Sym` has `STB_GLOBAL`/`STB_WEAK` bind and is undefined (`st_shndx` is `SHN_UNDEF`)
             #[inline]
             pub fn is_import(&self) -> bool {
                 let bind = self.st_info >> 4;
-                (bind == STB_GLOBAL || bind == STB_WEAK) && self.st_value == 0
+                (bind == STB_GLOBAL || bind == STB_WEAK)
+                    && self.st_shndx == crate::elf::section_header::SHN_UNDEF as _
             }
             /// Checks whether this `Sym` has type `STT_FUNC`
             #[inline]
@@ -353,11 +354,12 @@ impl Sym {
     pub fn size(container: Container) -> usize {
         Self::size_with(&Ctx::from(container))
     }
-    /// Checks whether this `Sym` has `STB_GLOBAL`/`STB_WEAK` bind and a `st_value` of 0
+    /// Checks whether this `Sym` has `STB_GLOBAL`/`STB_WEAK` bind and is undefined (`st_shndx` is `SHN_UNDEF`)
     #[inline]
     pub fn is_import(&self) -> bool {
         let bind = self.st_bind();
-        (bind == STB_GLOBAL || bind == STB_WEAK) && self.st_value == 0
+        (bind == STB_GLOBAL || bind == STB_WEAK)
+            && self.st_shndx == crate::elf::section_header::SHN_UNDEF as _
     }
     /// Checks whether this `Sym` has type `STT_FUNC`
     #[inline]

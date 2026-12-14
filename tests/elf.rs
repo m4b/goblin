@@ -545,3 +545,30 @@ fn test_symver() -> Result<(), goblin::error::Error> {
 
     Ok(())
 }
+
+#[test]
+fn sym_is_import_uses_undefined_section_index() {
+    use goblin::elf::sym::{STB_GLOBAL, STB_WEAK, Sym};
+    // defined global at value 0 (first symbol of a section) is not an import
+    let defined = Sym {
+        st_name: 1,
+        st_info: (STB_GLOBAL << 4) | 2,
+        st_other: 0,
+        st_shndx: 1,
+        st_value: 0,
+        st_size: 4,
+    };
+    assert!(!defined.is_import());
+    // undefined symbol with a non-zero value (e.g. MIPS lazy stub) is an import
+    let undef = Sym {
+        st_shndx: 0,
+        st_value: 0x7d90,
+        ..defined
+    };
+    assert!(undef.is_import());
+    let weak = Sym {
+        st_info: (STB_WEAK << 4) | 2,
+        ..undef
+    };
+    assert!(weak.is_import());
+}

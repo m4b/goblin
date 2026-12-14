@@ -58,3 +58,28 @@ fn test_indirect_section_name() {
         Err(_) => unreachable!(),
     }
 }
+
+#[test]
+fn zero_iat_rva_keeps_imports() {
+    let orig = include_bytes!("bins/pe/well_formed_import.exe.bin");
+    let pe = goblin::pe::PE::parse(orig).unwrap();
+    let base = pe.imports.len();
+    assert!(base > 0);
+    let oh = pe.header.optional_header.unwrap();
+    let dd = *oh.data_directories.get_import_table().unwrap();
+    let off = goblin::pe::utils::find_offset(
+        dd.virtual_address as usize,
+        &pe.sections,
+        oh.windows_fields.file_alignment,
+        &goblin::pe::options::ParseOptions::default(),
+    )
+    .unwrap();
+    let mut bytes = orig.to_vec();
+    let mut i = off;
+    while bytes[i..i + 20].iter().any(|b| *b != 0) {
+        bytes[i + 16..i + 20].copy_from_slice(&[0; 4]); // import_address_table_rva
+        i += 20;
+    }
+    let pe2 = goblin::pe::PE::parse(&bytes).unwrap();
+    assert_eq!(pe2.imports.len(), base);
+}

@@ -261,9 +261,12 @@ impl ImportDirectoryEntry {
 
     /// Whether the entry is _possibly_ valid.
     ///
-    /// Both [`Self::name_rva`] and [`Self::import_address_table_rva`] must be non-zero
+    /// [`Self::name_rva`] must be non-zero, and at least one of
+    /// [`Self::import_address_table_rva`] and [`Self::import_lookup_table_rva`] must be non-zero
+    /// (a zero IAT RVA is tolerated, the lookup table is used instead)
     pub fn is_possibly_valid(&self) -> bool {
-        self.name_rva != 0 && self.import_address_table_rva != 0
+        self.name_rva != 0
+            && (self.import_address_table_rva != 0 || self.import_lookup_table_rva != 0)
     }
 }
 

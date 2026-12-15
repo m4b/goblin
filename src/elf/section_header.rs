@@ -501,8 +501,9 @@ if_alloc! {
             }
             Ok(())
         }
+        /// Whether this section holds relocations, with (`SHT_RELA`) or without (`SHT_REL`) addends
         pub fn is_relocation(&self) -> bool {
-            self.sh_type == SHT_RELA
+            self.sh_type == SHT_RELA || self.sh_type == SHT_REL
         }
         pub fn is_executable(&self) -> bool {
             self.is_alloc() && self.sh_flags as u32 & SHF_EXECINSTR == SHF_EXECINSTR
@@ -589,6 +590,24 @@ if_alloc! {
                     let shdr: section_header64::SectionHeader = self.into();
                     bytes.pwrite_with(shdr, 0, le).unwrap();
                 }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn is_relocation() {
+            for (sh_type, expected) in [
+                (SHT_REL, true),
+                (SHT_RELA, true),
+                (SHT_PROGBITS, false),
+                (SHT_SYMTAB, false),
+            ] {
+                let shdr = SectionHeader { sh_type, ..SectionHeader::new() };
+                assert_eq!(shdr.is_relocation(), expected, "{}", sht_to_str(sh_type));
             }
         }
     }

@@ -374,13 +374,26 @@ impl<'a> Iterator for SymbolIterator<'a> {
             None
         } else {
             self.count += 1;
-            match self.data.gread_with::<Nlist>(&mut self.offset, self.ctx) {
-                Ok(symbol) => match self.data.pread(self.strtab + symbol.n_strx) {
-                    Ok(name) => Some(Ok((name, symbol))),
-                    Err(e) => Some(Err(e.into())),
-                },
-                Err(e) => Some(Err(e)),
+            let result = match self.data.gread_with::<Nlist>(&mut self.offset, self.ctx) {
+                Ok(symbol) => {
+                    let name: error::Result<&'a str> = match self.strtab.checked_add(symbol.n_strx)
+                    {
+                        Some(off) => self.data.pread(off).map_err(Into::into),
+                        None => Err(error::Error::Malformed(format!(
+                            "symbol name offset overflows: {}",
+                            symbol.n_strx
+                        ))),
+                    };
+                    name.map(|name| (name, symbol))
+                }
+                Err(e) => Err(e),
+            };
+            // A failed read means the claimed count is past the data: end here
+            // instead of yielding one error per claimed slot.
+            if result.is_err() {
+                self.count = self.nsyms;
             }
+            Some(result)
         }
     }
 }

@@ -922,7 +922,13 @@ impl<'a> ExceptionData<'a> {
 
     /// Returns the function at the given index.
     pub fn get_function(&self, index: usize) -> error::Result<RuntimeFunction> {
-        self.get_function_by_offset(self.offset + index * RUNTIME_FUNCTION_SIZE)
+        let offset = index
+            .checked_mul(RUNTIME_FUNCTION_SIZE)
+            .and_then(|offset| offset.checked_add(self.offset))
+            .ok_or_else(|| {
+                error::Error::Malformed(format!("runtime function index {index} is out of range"))
+            })?;
+        self.get_function_by_offset(offset)
     }
 
     /// Returns an iterator over ARM64 runtime function entries.
@@ -934,7 +940,13 @@ impl<'a> ExceptionData<'a> {
 
     /// Returns an ARM64 runtime function at the given index.
     pub fn get_function_arm64(&self, index: usize) -> error::Result<Arm64RuntimeFunction> {
-        self.get_function_by_offset_arm64(self.offset + index * size_of::<Arm64RuntimeFunction>())
+        let offset = index
+            .checked_mul(size_of::<Arm64RuntimeFunction>())
+            .and_then(|offset| offset.checked_add(self.offset))
+            .ok_or_else(|| {
+                error::Error::Malformed(format!("runtime function index {index} is out of range"))
+            })?;
+        self.get_function_by_offset_arm64(offset)
     }
 
     /// Performs a binary search to find a function entry covering the given RVA relative to the
@@ -1000,7 +1012,17 @@ impl<'a> ExceptionData<'a> {
         sections: &[section_table::SectionTable],
         opts: &options::ParseOptions,
     ) -> error::Result<UnwindInfo<'a>> {
+        // Each chained entry must be a distinct entry of this table, so a longer chain contains a
+        // cycle (e.g. an entry referring to itself) and would never terminate.
+        let mut chain_len = 0;
         while function.unwind_info_address % 2 != 0 {
+            if chain_len >= self.len() {
+                return Err(error::Error::Malformed(format!(
+                    "cycle in chained runtime function entries ({:#x})",
+                    function.unwind_info_address
+                )));
+            }
+            chain_len += 1;
             let rva = (function.unwind_info_address & !1) as usize;
             function = self.get_function_by_rva_with_opts(rva, sections, opts)?;
         }
@@ -1065,18 +1087,32 @@ impl<'a> ExceptionData<'a> {
 
     #[inline]
     fn get_function_by_offset(&self, offset: usize) -> error::Result<RuntimeFunction> {
-        debug_assert!((offset - self.offset) % RUNTIME_FUNCTION_SIZE == 0);
-        debug_assert!(offset < self.offset + self.size);
-
+        self.check_function_offset(offset, RUNTIME_FUNCTION_SIZE)?;
         Ok(self.bytes.pread_with(offset, scroll::LE)?)
     }
 
     #[inline]
     fn get_function_by_offset_arm64(&self, offset: usize) -> error::Result<Arm64RuntimeFunction> {
-        debug_assert!((offset - self.offset) % size_of::<Arm64RuntimeFunction>() == 0);
-        debug_assert!(offset < self.offset + self.size);
-
+        self.check_function_offset(offset, size_of::<Arm64RuntimeFunction>())?;
         Ok(self.bytes.pread_with(offset, scroll::LE)?)
+    }
+
+    /// Checks that `offset` is the offset of an entry of the exception table. The offset may come
+    /// from the binary (chained unwind info) or from the caller (function index).
+    fn check_function_offset(&self, offset: usize, entry_size: usize) -> error::Result<()> {
+        let in_table = offset.checked_sub(self.offset).is_some_and(|relative| {
+            relative % entry_size == 0
+                && relative
+                    .checked_add(entry_size)
+                    .is_some_and(|end| end <= self.size)
+        });
+        if in_table {
+            Ok(())
+        } else {
+            Err(error::Error::Malformed(format!(
+                "runtime function offset {offset:#x} is not an entry of the exception table"
+            )))
+        }
     }
 }
 
@@ -2118,8 +2154,129 @@ impl<'a> Iterator for Arm64UnwindCodeIterator<'a> {
 #[cfg(test)]
 mod tests {
     use crate::pe::data_directories::DataDirectory;
+    use crate::pe::section_table::SectionTable;
 
     use super::*;
+
+    /// Exception data with two x64 runtime functions at RVA 0x1000, the first one chaining to
+    /// `chained_rva`.
+    fn chained_exception_data(bytes: &mut [u8; 0x200], chained_rva: u32) -> SectionTable {
+        let first = RuntimeFunction {
+            begin_address: 0x2000,
+            end_address: 0x2010,
+            unwind_info_address: chained_rva | 1,
+        };
+        let second = RuntimeFunction {
+            begin_address: 0x2010,
+            end_address: 0x2020,
+            unwind_info_address: 0x1100,
+        };
+        bytes.pwrite_with(first, 0, scroll::LE).unwrap();
+        bytes
+            .pwrite_with(second, RUNTIME_FUNCTION_SIZE, scroll::LE)
+            .unwrap();
+        // UNWIND_INFO version 1 without flags nor unwind codes at RVA 0x1100.
+        bytes[0x100] = 1;
+        SectionTable {
+            virtual_address: 0x1000,
+            virtual_size: 0x200,
+            size_of_raw_data: 0x200,
+            pointer_to_raw_data: 0,
+            ..SectionTable::default()
+        }
+    }
+
+    fn get_unwind_info_of_first_function(chained_rva: u32) -> error::Result<()> {
+        let mut bytes = [0u8; 0x200];
+        let section = chained_exception_data(&mut bytes, chained_rva);
+        let directory = DataDirectory {
+            virtual_address: 0x1000,
+            size: 2 * RUNTIME_FUNCTION_SIZE as u32,
+        };
+        let exception_data =
+            ExceptionData::parse(&bytes, directory, &[section.clone()], 0x200).unwrap();
+        let function = exception_data.get_function(0).unwrap();
+        exception_data
+            .get_unwind_info(function, &[section])
+            .map(|_| ())
+    }
+
+    fn run_with_timeout(f: fn() -> error::Result<()>) -> error::Result<()> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(f()));
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("get_unwind_info did not terminate")
+    }
+
+    #[test]
+    fn get_unwind_info_chained_to_itself() {
+        let result = run_with_timeout(|| get_unwind_info_of_first_function(0x1000));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn get_unwind_info_chained_cycle() {
+        // The second function chains back to the first one.
+        let result = run_with_timeout(|| {
+            let mut bytes = [0u8; 0x200];
+            let section = chained_exception_data(&mut bytes, 0x1000 + RUNTIME_FUNCTION_SIZE as u32);
+            bytes
+                .pwrite_with(0x1001u32, RUNTIME_FUNCTION_SIZE + 8, scroll::LE)
+                .unwrap();
+            let directory = DataDirectory {
+                virtual_address: 0x1000,
+                size: 2 * RUNTIME_FUNCTION_SIZE as u32,
+            };
+            let exception_data =
+                ExceptionData::parse(&bytes, directory, &[section.clone()], 0x200).unwrap();
+            let function = exception_data.get_function(0).unwrap();
+            exception_data
+                .get_unwind_info(function, &[section])
+                .map(|_| ())
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn get_unwind_info_chained_valid() {
+        // A chain to the second function resolves the unwind info of the second function.
+        assert!(get_unwind_info_of_first_function(0x1000 + RUNTIME_FUNCTION_SIZE as u32).is_ok());
+    }
+
+    #[test]
+    fn get_unwind_info_chained_outside_of_table() {
+        // RVAs before the table, inside an entry, and after the table.
+        for chained_rva in [0x0ff4, 0x1004, 0x1000 + 2 * RUNTIME_FUNCTION_SIZE as u32] {
+            assert!(get_unwind_info_of_first_function(chained_rva).is_err());
+        }
+    }
+
+    #[test]
+    fn get_function_out_of_range() {
+        let mut bytes = [0u8; 0x200];
+        let section = chained_exception_data(&mut bytes, 0x1000);
+        let directory = DataDirectory {
+            virtual_address: 0x1000,
+            size: 2 * RUNTIME_FUNCTION_SIZE as u32,
+        };
+        let exception_data =
+            ExceptionData::parse(&bytes, directory, &[section.clone()], 0x200).unwrap();
+        assert!(exception_data.get_function(1).is_ok());
+        assert!(exception_data.get_function(2).is_err());
+        assert!(exception_data.get_function(usize::MAX).is_err());
+        assert!(
+            exception_data
+                .get_function(usize::MAX / RUNTIME_FUNCTION_SIZE)
+                .is_err()
+        );
+        assert!(
+            exception_data
+                .get_function_arm64(usize::MAX / size_of::<Arm64RuntimeFunction>())
+                .is_err()
+        );
+        assert!(exception_data.get_function_arm64(4).is_err());
+    }
 
     #[test]
     fn test_size_of_runtime_function() {

@@ -30,7 +30,7 @@ impl PE<'_> {
     }
 
     /// Returns the Authenticode hash ranges or [`error::Error::Malformed`] if any range is invalid.
-    pub fn try_authenticode_ranges(&self) -> error::Result<ExcludedSectionsIter<'_>> {
+    fn try_authenticode_ranges(&self) -> error::Result<ExcludedSectionsIter<'_>> {
         if let Some(excluded) = &self.authenticode_excluded_sections {
             excluded.validate_ranges(self.bytes.len(), &self.sections)?;
         }

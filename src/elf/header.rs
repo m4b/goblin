@@ -245,18 +245,19 @@ if_alloc! {
             }
         }
         pub fn new(ctx: Ctx) -> Self {
-            use crate::elf32;
-            use crate::elf64;
+            // Use the full paths: the `elf32`/`elf64` re-export modules only
+            // exist when their feature is enabled, and this must build with
+            // either one alone.
             let (typ, ehsize, phentsize, shentsize) = match ctx.container {
                 Container::Little => {
                     (ELFCLASS32, header32::SIZEOF_EHDR,
-                     elf32::program_header::SIZEOF_PHDR,
-                     elf32::section_header::SIZEOF_SHDR)
+                     crate::elf::program_header::program_header32::SIZEOF_PHDR,
+                     crate::elf::section_header::section_header32::SIZEOF_SHDR)
                 },
                 Container::Big => {
                     (ELFCLASS64, header64::SIZEOF_EHDR,
-                     elf64::program_header::SIZEOF_PHDR,
-                     elf64::section_header::SIZEOF_SHDR)
+                     crate::elf::program_header::program_header64::SIZEOF_PHDR,
+                     crate::elf::section_header::section_header64::SIZEOF_SHDR)
                 }
             };
             let byteorder = match ctx.le { Endian::Little => ELFDATA2LSB, Endian::Big => ELFDATA2MSB };

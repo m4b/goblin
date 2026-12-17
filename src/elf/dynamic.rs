@@ -836,7 +836,10 @@ pub mod dyn32 {
 
     pub const SIZEOF_DYN: usize = 8;
 
-    elf_dyn_std_impl!(u32, crate::elf32::program_header::ProgramHeader);
+    elf_dyn_std_impl!(
+        u32,
+        crate::elf::program_header::program_header32::ProgramHeader
+    );
     elf_dynamic_info_std_impl!(
         u32,
         crate::elf::program_header::program_header32::ProgramHeader
@@ -850,7 +853,10 @@ pub mod dyn64 {
 
     pub const SIZEOF_DYN: usize = 16;
 
-    elf_dyn_std_impl!(u64, crate::elf64::program_header::ProgramHeader);
+    elf_dyn_std_impl!(
+        u64,
+        crate::elf::program_header::program_header64::ProgramHeader
+    );
     elf_dynamic_info_std_impl!(
         u64,
         crate::elf::program_header::program_header64::ProgramHeader

@@ -13,17 +13,33 @@ use core::ops::Range;
 use log::debug;
 
 use super::{PE, section_table::SectionTable};
+use crate::error;
 
 static PADDING: [u8; 7] = [0; 7];
 
 impl PE<'_> {
     /// Returns the various ranges of the binary that are relevant for signature.
+    /// Returns an empty iterator if any range is invalid.
     pub fn authenticode_ranges(&self) -> ExcludedSectionsIter<'_> {
-        ExcludedSectionsIter {
+        self.try_authenticode_ranges()
+            .unwrap_or_else(|_| ExcludedSectionsIter {
+                pe: self,
+                state: IterState::Done,
+                sections: VecDeque::default(),
+            })
+    }
+
+    /// Returns the Authenticode hash ranges or [`error::Error::Malformed`] if any range is invalid.
+    fn try_authenticode_ranges(&self) -> error::Result<ExcludedSectionsIter<'_>> {
+        if let Some(excluded) = &self.authenticode_excluded_sections {
+            excluded.validate_ranges(self.bytes.len(), &self.sections)?;
+        }
+
+        Ok(ExcludedSectionsIter {
             pe: self,
             state: IterState::default(),
             sections: VecDeque::default(),
-        }
+        })
     }
 }
 
@@ -50,6 +66,47 @@ impl ExcludedSections {
             certificate_table_size,
             end_image_header,
         }
+    }
+
+    fn validate_ranges(&self, file_size: usize, sections: &[SectionTable]) -> error::Result<()> {
+        let data_end = file_size
+            .checked_sub(self.certificate_table_size)
+            .ok_or_else(|| {
+                error::Error::Malformed(format!(
+                    "certificate table size {:#x} exceeds file size {file_size:#x}",
+                    self.certificate_table_size
+                ))
+            })?;
+
+        if self.checksum.end > self.datadir_entry_certtable.start
+            || self.datadir_entry_certtable.end > self.end_image_header
+            || self.end_image_header > data_end
+        {
+            return Err(error::Error::Malformed(format!(
+                "invalid SizeOfHeaders {:#x} for Authenticode",
+                self.end_image_header
+            )));
+        }
+
+        // Bound the total as well as each range, since sections may overlap.
+        let mut remaining = data_end - self.end_image_header;
+        for section in sections {
+            let size = section.size_of_raw_data as usize;
+            if size == 0 {
+                continue;
+            }
+
+            let start = section.pointer_to_raw_data as usize;
+            if size > remaining || start.checked_add(size).is_none_or(|end| end > data_end) {
+                return Err(error::Error::Malformed(format!(
+                    "invalid section range at offset {start:#x} with size {size:#x}"
+                )));
+            }
+
+            remaining -= size;
+        }
+
+        Ok(())
     }
 }
 
@@ -272,5 +329,90 @@ impl<'s> Iterator for ExcludedSectionsIter<'s> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BYTES: &[u8] = include_bytes!("../../tests/bins/pe/no_debug_directories.exe.bin");
+
+    #[test]
+    fn test_valid_authenticode_ranges() {
+        let mut pe = PE::parse(BYTES).unwrap();
+
+        let expected = [
+            &BYTES[..0xD0],       // Before CheckSum
+            &BYTES[0xD4..0x120],  // Between CheckSum and the Certificate Table entry
+            &BYTES[0x128..0x200], // Rest of the headers
+            &BYTES[0x200..],      // .text
+        ];
+
+        assert!(pe.authenticode_ranges().eq(expected));
+
+        pe.sections.push(SectionTable {
+            pointer_to_raw_data: u32::MAX,
+            ..Default::default()
+        });
+
+        assert!(pe.try_authenticode_ranges().unwrap().eq(expected));
+    }
+
+    #[test]
+    fn test_section_past_eof() {
+        let mut pe = PE::parse(BYTES).unwrap();
+        pe.sections[0].size_of_raw_data += 1;
+
+        let result = pe.try_authenticode_ranges();
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+        assert!(pe.authenticode_ranges().next().is_none());
+
+        let mut pe = PE::parse(BYTES).unwrap();
+        pe.sections[0].pointer_to_raw_data += 1;
+
+        let result = pe.try_authenticode_ranges();
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+
+        pe.sections[0].pointer_to_raw_data = u32::MAX;
+
+        let result = pe.try_authenticode_ranges();
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+    }
+
+    #[test]
+    fn test_invalid_size_of_headers() {
+        let mut pe = PE::parse(BYTES).unwrap();
+
+        let excluded = pe.authenticode_excluded_sections.as_mut().unwrap();
+        excluded.end_image_header = excluded.datadir_entry_certtable.end - 1;
+
+        let result = pe.try_authenticode_ranges();
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+
+        let excluded = pe.authenticode_excluded_sections.as_mut().unwrap();
+        excluded.end_image_header = BYTES.len() + 1;
+
+        let result = pe.try_authenticode_ranges();
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+    }
+
+    #[test]
+    fn test_overlapping_sections_exceed_file_size() {
+        let mut pe = PE::parse(BYTES).unwrap();
+        pe.sections.push(pe.sections[0].clone());
+
+        let result = pe.try_authenticode_ranges();
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+    }
+
+    #[test]
+    fn test_oversized_certificate_table() {
+        let mut pe = PE::parse(BYTES).unwrap();
+        let excluded = pe.authenticode_excluded_sections.as_mut().unwrap();
+        excluded.certificate_table_size = BYTES.len() + 1;
+
+        let result = pe.try_authenticode_ranges();
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
     }
 }

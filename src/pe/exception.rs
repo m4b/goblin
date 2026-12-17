@@ -53,6 +53,9 @@ use crate::pe::options;
 use crate::pe::section_table;
 use crate::pe::utils;
 
+/// When set, [`RuntimeFunction::unwind_info_address`] points to another runtime function entry.
+pub const RUNTIME_FUNCTION_INDIRECT: u32 = 0x01;
+
 /// **N**o handlers.
 #[allow(unused)]
 const UNW_FLAG_NHANDLER: u8 = 0x00;
@@ -922,6 +925,12 @@ impl<'a> ExceptionData<'a> {
 
     /// Returns the function at the given index.
     pub fn get_function(&self, index: usize) -> error::Result<RuntimeFunction> {
+        if index >= self.len() {
+            return Err(error::Error::Malformed(format!(
+                "runtime function index {index} out of bounds"
+            )));
+        }
+
         self.get_function_by_offset(self.offset + index * RUNTIME_FUNCTION_SIZE)
     }
 
@@ -1000,8 +1009,23 @@ impl<'a> ExceptionData<'a> {
         sections: &[section_table::SectionTable],
         opts: &options::ParseOptions,
     ) -> error::Result<UnwindInfo<'a>> {
-        while function.unwind_info_address % 2 != 0 {
-            let rva = (function.unwind_info_address & !1) as usize;
+        let mut count = 0;
+        let mut prev_rva = None;
+
+        while function.unwind_info_address & RUNTIME_FUNCTION_INDIRECT != 0 {
+            let rva = (function.unwind_info_address & !RUNTIME_FUNCTION_INDIRECT) as usize;
+
+            if count == self.len() || prev_rva == Some(rva) {
+                return Err(error::Error::Malformed(format!(
+                    "invalid runtime function chain at rva {rva:#x}"
+                )));
+            }
+
+            count += 1;
+            if count.is_power_of_two() {
+                prev_rva = Some(rva);
+            }
+
             function = self.get_function_by_rva_with_opts(rva, sections, opts)?;
         }
 
@@ -1059,6 +1083,14 @@ impl<'a> ExceptionData<'a> {
                     rva
                 ))
             })?;
+
+        if offset.checked_sub(self.offset).is_none_or(|x| {
+            x % RUNTIME_FUNCTION_SIZE != 0 || x / RUNTIME_FUNCTION_SIZE >= self.len()
+        }) {
+            return Err(error::Error::Malformed(format!(
+                "invalid runtime function offset {offset:#x} in exception table"
+            )));
+        }
 
         self.get_function_by_offset(offset)
     }
@@ -2283,6 +2315,108 @@ mod tests {
     //     assert_eq!(unwind_info.code_bytes, expected);
     // }
 
+    fn get_unwind_info(
+        bytes: &[u8],
+        table_rva: u32,
+        unwind_info_address: u32,
+    ) -> error::Result<UnwindInfo<'_>> {
+        let opts = options::ParseOptions {
+            resolve_rva: false,
+            ..Default::default()
+        };
+        let directory = DataDirectory {
+            virtual_address: table_rva,
+            size: 3 * RUNTIME_FUNCTION_SIZE as u32,
+        };
+        let data = ExceptionData::parse_with_opts(bytes, directory, &[], 1, &opts).unwrap();
+        let function = RuntimeFunction {
+            unwind_info_address,
+            ..Default::default()
+        };
+
+        data.get_unwind_info_with_opts(function, &[], &opts)
+    }
+
+    #[test]
+    fn test_chained_unwind_info_cycles() {
+        #[rustfmt::skip]
+        const BYTES: &[u8] = &[
+            // +0x00
+            0x00, 0x00, 0x00, 0x00, // BeginAddress
+            0x00, 0x00, 0x00, 0x00, // EndAddress
+            0x01, 0x00, 0x00, 0x00, // UnwindInfoAddress = 0x00 | 1 (self-reference)
+
+            // +0x0c
+            0x00, 0x00, 0x00, 0x00, // BeginAddress
+            0x00, 0x00, 0x00, 0x00, // EndAddress
+            0x19, 0x00, 0x00, 0x00, // UnwindInfoAddress = 0x18 | 1
+
+            // +0x18
+            0x00, 0x00, 0x00, 0x00, // BeginAddress
+            0x00, 0x00, 0x00, 0x00, // EndAddress
+            0x0D, 0x00, 0x00, 0x00, // UnwindInfoAddress = 0x0c | 1
+        ];
+
+        let result = get_unwind_info(BYTES, 0, RUNTIME_FUNCTION_INDIRECT);
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+
+        let result = get_unwind_info(BYTES, 0, 0x0C | RUNTIME_FUNCTION_INDIRECT);
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+    }
+
+    #[test]
+    fn test_invalid_unwind_info_redirects() {
+        let mut bytes = [0; 0x40];
+        bytes[0] = 1;
+
+        let result = get_unwind_info(&bytes, 0x10, 0x04 | RUNTIME_FUNCTION_INDIRECT);
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+
+        let result = get_unwind_info(&bytes, 0x10, 0x14 | RUNTIME_FUNCTION_INDIRECT);
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+
+        let result = get_unwind_info(&bytes, 0x10, 0x34 | RUNTIME_FUNCTION_INDIRECT);
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+    }
+
+    #[test]
+    fn test_valid_unwind_info_redirects() {
+        #[rustfmt::skip]
+        const BYTES: &[u8] = &[
+            // +0x00
+            0x00, 0x00, 0x00, 0x00, // BeginAddress
+            0x00, 0x00, 0x00, 0x00, // EndAddress
+            0x19, 0x00, 0x00, 0x00, // UnwindInfoAddress = 0x18 | 1
+
+            // +0x0c
+            0x00, 0x00, 0x00, 0x00, // BeginAddress
+            0x00, 0x00, 0x00, 0x00, // EndAddress
+            0x24, 0x00, 0x00, 0x00, // UnwindInfoAddress = 0x24 (UNWIND_INFO)
+
+            // +0x18
+            0x00, 0x00, 0x00, 0x00, // BeginAddress
+            0x00, 0x00, 0x00, 0x00, // EndAddress
+            0x0D, 0x00, 0x00, 0x00, // UnwindInfoAddress = 0x0c | 1
+
+            // UNWIND_INFO at RVA 0x24
+            0x01, // Version = 1, Flags = 0
+            0x04, // SizeOfProlog
+            0x01, // CountOfCodes
+            0x00, // FrameRegister = 0, FrameOffset = 0
+            0x04, 0x62, // UWOP_ALLOC_SMALL (offset 4, size 56)
+            0x00, 0x00, // Pad for unwind slots
+        ];
+
+        let unwind_info = get_unwind_info(BYTES, 0, 0x24).unwrap();
+        assert_eq!(unwind_info.code_bytes, &[0x04, 0x62]);
+
+        let unwind_info = get_unwind_info(BYTES, 0, 0x0C | RUNTIME_FUNCTION_INDIRECT).unwrap();
+        assert_eq!(unwind_info.code_bytes, &[0x04, 0x62]);
+
+        let unwind_info = get_unwind_info(BYTES, 0, RUNTIME_FUNCTION_INDIRECT).unwrap();
+        assert_eq!(unwind_info.code_bytes, &[0x04, 0x62]);
+    }
+
     #[test]
     fn test_unwind_codes_one_epilog() {
         // ; Prologue
@@ -2602,6 +2736,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(ed.functions().count(), 2);
+        assert!(ed.get_function(1).is_ok());
+
+        let result = ed.get_function(2);
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
+
+        let result = ed.get_function(usize::MAX);
+        assert!(matches!(result, Err(error::Error::Malformed(_))));
     }
 
     mod arm64 {

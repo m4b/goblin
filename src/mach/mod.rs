@@ -363,7 +363,12 @@ impl<'a> Iterator for FatArchIterator<'a> {
                 .data
                 .pread_with::<fat::FatArch>(offset, scroll::BE)
                 .map_err(core::convert::Into::into);
-            self.index += 1;
+            // Every later entry would fail too.
+            self.index = if arch.is_ok() {
+                self.index + 1
+            } else {
+                self.narches
+            };
             Some(arch)
         }
     }
@@ -440,7 +445,10 @@ impl<'a> Iterator for SingleArchIterator<'a> {
                     let bytes = arch.slice(self.data);
                     Some(extract_multi_entry(bytes))
                 }
-                Err(e) => Some(Err(e.into())),
+                Err(e) => {
+                    self.index = self.narches;
+                    Some(Err(e.into()))
+                }
             }
         }
     }
@@ -586,7 +594,7 @@ impl<'a> Mach<'a> {
 
 #[cfg(test)]
 mod test {
-    use super::{Mach, SingleArch};
+    use super::{Mach, MultiArch, SingleArch};
     use crate::error::Error;
 
     #[test]
@@ -721,5 +729,44 @@ mod test {
             matches!(err, Error::Malformed(_)),
             "expected Malformed error on base + entryoff overflow, got {err:?}"
         );
+    }
+
+    #[test]
+    fn fat_arch_iterator_stops_after_first_error() {
+        // 8-byte fat header claiming 0x0600_0000 architectures with no FatArch entries.
+        let bytes = [0xca, 0xfe, 0xba, 0xbe, 0x06, 0x00, 0x00, 0x00];
+        let multi = MultiArch::new(&bytes).unwrap();
+        let items: alloc::vec::Vec<_> = multi.iter_arches().collect();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_err());
+    }
+
+    #[test]
+    fn single_arch_iterator_stops_after_fat_arch_read_error() {
+        let bytes = [0xca, 0xfe, 0xba, 0xbe, 0x06, 0x00, 0x00, 0x00];
+        let multi = MultiArch::new(&bytes).unwrap();
+        let items: alloc::vec::Vec<_> = multi.into_iter().collect();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_err());
+    }
+
+    #[test]
+    fn single_arch_iterator_continues_after_entry_parse_error() {
+        let mut bytes = alloc::vec![0u8; 80];
+        bytes[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+        bytes[4..8].copy_from_slice(&2u32.to_be_bytes());
+        // FatArch 0: empty slice -> extract_multi_entry fails
+        // FatArch 1: valid 64-bit Mach-O header at offset 48, size 32
+        bytes[28..32].copy_from_slice(&0x0100_0007u32.to_be_bytes());
+        bytes[36..40].copy_from_slice(&48u32.to_be_bytes());
+        bytes[40..44].copy_from_slice(&32u32.to_be_bytes());
+        bytes[48..52].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        bytes[52..56].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+
+        let multi = MultiArch::new(&bytes).unwrap();
+        let items: alloc::vec::Vec<_> = multi.into_iter().collect();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_err());
+        assert!(items[1].is_ok());
     }
 }

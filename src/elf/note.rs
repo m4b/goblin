@@ -203,6 +203,11 @@ if_alloc! {
                     _ => "NT_UNKNOWN"
                 };
             }
+            // The meaning of `n_type` depends on the name, e.g. type 3 is a build ID
+            // only in a "GNU" note
+            if self.name != "GNU" {
+                return "NT_UNKNOWN";
+            }
             match self.n_type {
                 NT_GNU_ABI_TAG => "NT_GNU_ABI_TAG",
                 NT_GNU_HWCAP => "NT_GNU_HWCAP",
@@ -281,6 +286,17 @@ if_alloc! {
                 offset: start,
                 ctx: CONTEXT,
             }
+        }
+
+        #[test]
+        fn type_to_str_depends_on_name() {
+            let type_to_str = |name, n_type| Note { n_type, name, desc: &[] }.type_to_str();
+
+            assert_eq!(type_to_str("GNU", NT_GNU_BUILD_ID), "NT_GNU_BUILD_ID");
+            assert_eq!(type_to_str("CORE", NT_PRPSINFO), "NT_PRPSINFO");
+            // SystemTap probes also use type 3
+            assert_eq!(type_to_str("stapsdt", 3), "NT_UNKNOWN");
+            assert_eq!(type_to_str("", 1), "NT_UNKNOWN");
         }
 
         #[test]

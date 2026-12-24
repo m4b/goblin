@@ -54,6 +54,81 @@ fn parse_archive() {
     };
 }
 
+fn archive_member(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut bytes = format!(
+        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        name,
+        0,
+        0,
+        0,
+        644,
+        data.len()
+    )
+    .into_bytes();
+    bytes.extend_from_slice(data);
+    if data.len() % 2 == 1 {
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+fn archive_with_long_names(names: &[u8], second_name: &str) -> Vec<u8> {
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend(archive_member("//", names));
+    bytes.extend(archive_member("/0", b"one"));
+    bytes.extend(archive_member(second_name, b"two"));
+    bytes.extend(archive_member("short.o/", b"three"));
+    bytes
+}
+
+#[test]
+fn parse_msvc_long_names() {
+    let bytes = archive_with_long_names(
+        b"first_long_member.obj\0dir/second_long_member.obj\0",
+        "/22",
+    );
+    let archive = Archive::parse(&bytes).unwrap();
+    assert_eq!(
+        archive.members(),
+        [
+            "dir/second_long_member.obj",
+            "first_long_member.obj",
+            "short.o"
+        ]
+    );
+    assert_eq!(
+        archive.extract("first_long_member.obj", &bytes).unwrap(),
+        b"one"
+    );
+    assert_eq!(
+        archive
+            .extract("dir/second_long_member.obj", &bytes)
+            .unwrap(),
+        b"two"
+    );
+    assert_eq!(archive.extract("short.o", &bytes).unwrap(), b"three");
+}
+
+#[test]
+fn parse_gnu_long_names() {
+    let bytes =
+        archive_with_long_names(b"first_long_member.o/\ndir/second_long_member.o/\n", "/21");
+    let archive = Archive::parse(&bytes).unwrap();
+    assert_eq!(
+        archive.members(),
+        ["dir/second_long_member.o", "first_long_member.o", "short.o"]
+    );
+    assert_eq!(
+        archive.extract("first_long_member.o", &bytes).unwrap(),
+        b"one"
+    );
+    assert_eq!(
+        archive.extract("dir/second_long_member.o", &bytes).unwrap(),
+        b"two"
+    );
+    assert_eq!(archive.extract("short.o", &bytes).unwrap(), b"three");
+}
+
 fn get_libgoblin_rlib() -> PathBuf {
     // The test binary lives in `<build dir>/.../deps/`. Older cargo puts the final
     // `libgoblin.rlib` next to `deps/`; newer cargo may lay the build directory out

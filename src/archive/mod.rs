@@ -363,8 +363,8 @@ impl<'a> Index<'a> {
 }
 
 /// Member names greater than 16 bytes are indirectly referenced using a `/<idx` schema,
-/// where `idx` is an offset into a newline delimited string table directly following the `//` member
-/// of the archive.
+/// where `idx` is an offset into the string table directly following the `//` member of the archive.
+/// Names in this table end with `/\n` in GNU archives, and with a NUL byte in MSVC ones.
 #[derive(Debug, Default)]
 struct NameIndex<'a> {
     strtab: strtab::Strtab<'a>,
@@ -397,6 +397,8 @@ impl<'a> NameIndex<'a> {
                         name
                     ))),
                 }?;
+                // the table is only split on newlines, so an MSVC name still has the next ones after it
+                let name = name.split('\0').next().unwrap_or(name);
 
                 if name != "" {
                     Ok(name.trim_end_matches('/'))

@@ -225,7 +225,15 @@ impl<'a> ExportTrie<'a> {
             *offset = *offset + string.len() + 1;
             //println!("\t({}) string_len: {} offset: {:#x}", i, string.len(), *offset);
             // value is relative to export trie base
-            let next_node = Uleb128::read(&self.data, offset)? as usize + self.location.start;
+            let next_node = Uleb128::read(&self.data, offset)?;
+            let next_node = usize::try_from(next_node)
+                .ok()
+                .and_then(|next| next.checked_add(self.location.start))
+                .ok_or_else(|| {
+                    error::Error::Malformed(format!(
+                        "Export trie child offset {next_node} does not fit in platform `usize`"
+                    ))
+                })?;
             //println!("\t({}) string: {} next_node: {:#x}", _i, key, next_node);
             branches.push((key, next_node));
         }
@@ -246,7 +254,12 @@ impl<'a> ExportTrie<'a> {
             // ::std::io::stdin().read_line(&mut input).unwrap();
             // println!("@ {:#x} node: {:#x} current_symbol: {}", start, terminal_size, current_symbol);
             if terminal_size == 0 {
-                let nbranches = Uleb128::read(&self.data, &mut offset)? as usize;
+                let nbranches = Uleb128::read(&self.data, &mut offset)?;
+                let nbranches = usize::try_from(nbranches).map_err(|_| {
+                    error::Error::Malformed(format!(
+                        "Export trie branch count {nbranches} does not fit in platform `usize`"
+                    ))
+                })?;
                 //println!("\t@ {:#x} BRAN {}", *offset, nbranches);
                 let branches = self.walk_branches(nbranches, current_symbol, offset)?;
                 self.walk_nodes(libs, branches, exports)
@@ -263,7 +276,12 @@ impl<'a> ExportTrie<'a> {
                         "Export trie terminal size overflows the platform `usize`",
                     ))
                 })?;
-                let nchildren = Uleb128::read(&self.data, children_start)? as usize;
+                let nchildren = Uleb128::read(&self.data, children_start)?;
+                let nchildren = usize::try_from(nchildren).map_err(|_| {
+                    error::Error::Malformed(format!(
+                        "Export trie child count {nchildren} does not fit in platform `usize`"
+                    ))
+                })?;
                 let flags = Uleb128::read(&self.data, &mut offset)?;
                 //println!("\t@ {:#x} TERM {} flags: {:#x}", offset, nchildren, flags);
                 let info = ExportInfo::parse(&self.data, libs, flags, offset)?;
@@ -432,6 +450,45 @@ mod tests {
         cmd.export_size = u64_trunc_trie.len() as u32;
         assert!(matches!(
             ExportTrie::new(&u64_trunc_trie, &cmd).exports(&libs),
+            Err(error::Error::Malformed(_))
+        ));
+    }
+
+    // Only meaningful on 32-bit targets: on 64-bit, 2^32 fits in usize and the
+    // read fails for another reason. On 32-bit, the unfixed code truncates the
+    // child count 2^32 + 0 to 0 and returns the root export as if it had no children.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn child_count_exceeds_usize_is_malformed() {
+        let trie: [u8; 8] = [
+            0x02, // terminal_size
+            0x00, // flags
+            0x10, // address
+            0x80, 0x80, 0x80, 0x80, 0x10, // children_count = 2^32 as uleb128
+        ];
+        let mut cmd = load_command::DyldInfoCommand::default();
+        cmd.export_size = trie.len() as u32;
+        assert!(matches!(
+            ExportTrie::new(&trie, &cmd).exports(&[]),
+            Err(error::Error::Malformed(_))
+        ));
+    }
+
+    // Only meaningful on 32-bit targets. The unfixed code truncates the child
+    // offset 2^32 to 0, which points back at the root: an endless walk.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn child_offset_exceeds_usize_is_malformed() {
+        let trie: [u8; 9] = [
+            0x00, // terminal_size
+            0x01, // nbranches
+            b'a', 0x00, // edge_str
+            0x80, 0x80, 0x80, 0x80, 0x10, // child offset = 2^32 as uleb128
+        ];
+        let mut cmd = load_command::DyldInfoCommand::default();
+        cmd.export_size = trie.len() as u32;
+        assert!(matches!(
+            ExportTrie::new(&trie, &cmd).exports(&[]),
             Err(error::Error::Malformed(_))
         ));
     }

@@ -350,6 +350,7 @@ fn check_symver_expectations_verneed(
 
     // ELF file dependencies with version requirements.
     let need_files: Vec<_> = verneed.iter().collect();
+    assert_eq!(verneed.iter().len(), need_files.len());
     assert_eq!(
         expect_verneed.keys().len(),
         need_files.len(),
@@ -371,6 +372,7 @@ fn check_symver_expectations_verneed(
 
         // Version dependencies for this file dependency.
         let need_vers: Vec<_> = need_file.iter().collect();
+        assert_eq!(need_file.iter().len(), need_vers.len());
         assert_eq!(
             expect_vers.len(),
             need_vers.len(),
@@ -402,6 +404,7 @@ fn check_symver_expectations_verdef(
 
     // ELF version definitions.
     let defined_vers: Vec<_> = verdef.iter().collect();
+    assert_eq!(verdef.iter().len(), defined_vers.len());
     assert_eq!(
         expect_verdef.keys().len(),
         defined_vers.len(),
@@ -412,6 +415,7 @@ fn check_symver_expectations_verdef(
         // [0]   Defined version
         // [1..] Parent nodes
         let verdaux: Vec<_> = defined_ver.iter().collect();
+        assert_eq!(defined_ver.iter().len(), verdaux.len());
         assert!(verdaux.len() >= 1);
         let version = &verdaux[0];
         let parents = &verdaux[1..];

@@ -687,3 +687,37 @@ fn reexport_lib_ordinal_oob() {
         Err(goblin::error::Error::Malformed(_))
     ));
 }
+
+#[test]
+fn debug_with_invalid_utf8_names() {
+    let mut bytes: Vec<u8> = Vec::new();
+    let push = |bytes: &mut Vec<u8>, values: &[u32]| {
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    };
+    // mach_header_64: arm64 dylib with one load command of 152 bytes
+    push(&mut bytes, &[0xfeedfacf, 0x0100000c, 0, 6, 1, 152, 0, 0]);
+    // LC_SEGMENT_64 with one section
+    push(&mut bytes, &[0x19, 152]);
+    bytes.extend_from_slice(b"\xffDATA\0\0\0\0\0\0\0\0\0\0\0");
+    push(&mut bytes, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+    // section_64
+    bytes.extend_from_slice(b"__data\0\0\0\0\0\0\0\0\0\0");
+    bytes.extend_from_slice(b"\xfeDATA\0\0\0\0\0\0\0\0\0\0\0");
+    push(&mut bytes, &[0; 12]);
+
+    let mach = Mach::parse(&bytes).unwrap();
+    let debug = format!("{:?}", mach);
+    assert!(
+        debug.contains("segname: [255, 68, 65, 84, 65, 0,"),
+        "{}",
+        debug
+    );
+    assert!(debug.contains("sectname: \"__data\""), "{}", debug);
+    assert!(
+        debug.contains("segname: [254, 68, 65, 84, 65, 0,"),
+        "{}",
+        debug
+    );
+}

@@ -221,6 +221,10 @@ impl Symbol {
             strtab.get_at(offset as usize).ok_or_else(|| {
                 error::Error::Malformed(format!("Invalid Symbol name offset {:#x}", offset))
             })
+        } else if self.name[0] == 0 {
+            Err(error::Error::Malformed(
+                "Symbol name offset is within the string table length field".into(),
+            ))
         } else {
             Ok(self.name.pread(0)?)
         }
@@ -228,7 +232,8 @@ impl Symbol {
 
     /// Return the strtab offset of the symbol name.
     ///
-    /// Returns `None` if the name is inline.
+    /// Returns `None` if the name is inline, or if the offset is invalid because it
+    /// refers to the length field at the start of the string table.
     pub fn name_offset(&self) -> Option<u32> {
         // Symbol offset starts at the strtable's length, so let's adjust it
         let length_field_size = core::mem::size_of::<u32>() as u32;
@@ -237,7 +242,7 @@ impl Symbol {
             self.name
                 .pread_with(4, scroll::LE)
                 .ok()
-                .map(|offset: u32| offset - length_field_size)
+                .and_then(|offset: u32| offset.checked_sub(length_field_size))
         } else {
             None
         }
@@ -520,6 +525,41 @@ impl<'a> Iterator for SymbolIterator<'a> {
             let (name, symbol) = Symbol::parse(self.symbols, offset).ok()?;
             self.index += 1 + symbol.number_of_aux_symbols as usize;
             Some((index, name, symbol))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn symbol_with_strtab_offset(offset: u32) -> Symbol {
+        let mut bytes = [0u8; COFF_SYMBOL_SIZE];
+        bytes[4..8].copy_from_slice(&offset.to_le_bytes());
+        Symbol::parse(&bytes, 0).unwrap().1
+    }
+
+    #[test]
+    fn name_offset_in_string_table() {
+        let strtab = strtab::Strtab::parse(b"foo bar ", 0, 8, 0).unwrap();
+
+        let symbol = symbol_with_strtab_offset(4);
+        assert_eq!(symbol.name_offset(), Some(0));
+        assert_eq!(symbol.name(&strtab).unwrap(), "foo");
+
+        let symbol = symbol_with_strtab_offset(8);
+        assert_eq!(symbol.name_offset(), Some(4));
+        assert_eq!(symbol.name(&strtab).unwrap(), "bar");
+    }
+
+    #[test]
+    fn name_offset_in_string_table_length_field() {
+        let strtab = strtab::Strtab::parse(b"foo bar ", 0, 8, 0).unwrap();
+
+        for offset in 0..4 {
+            let symbol = symbol_with_strtab_offset(offset);
+            assert_eq!(symbol.name_offset(), None);
+            assert!(symbol.name(&strtab).is_err());
         }
     }
 }

@@ -114,10 +114,18 @@ impl SectionTable {
         let original_bytes = pe_bytes.get(section_start..section_end).map(Cow::Borrowed);
 
         if original_bytes.is_some() && self.virtual_size > self.size_of_raw_data {
+            let padded_len: usize = self.virtual_size.try_into()?;
             let mut bytes: Vec<u8> = Vec::new();
-            bytes.resize(self.size_of_raw_data.try_into()?, 0);
-            bytes.copy_from_slice(&original_bytes.unwrap());
-            bytes.resize(self.virtual_size.try_into()?, 0);
+            // virtual_size comes from the file: a small file can claim 4 GiB of zero padding,
+            // so report a failed allocation instead of aborting the process.
+            bytes.try_reserve_exact(padded_len).map_err(|_| {
+                Error::Malformed(format!(
+                    "Cannot allocate {} bytes for the zero padded section data",
+                    padded_len
+                ))
+            })?;
+            bytes.extend_from_slice(&original_bytes.unwrap());
+            bytes.resize(padded_len, 0);
 
             Ok(Some(Cow::Owned(bytes)))
         } else {

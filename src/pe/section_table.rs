@@ -233,10 +233,30 @@ impl SectionTable {
         }
     }
 
+    /// Returns an iterator over the COFF relocations of this section.
+    ///
+    /// When the section has too many relocations for `number_of_relocations`
+    /// ([`IMAGE_SCN_LNK_NRELOC_OVFL`]), the count is read from the first record of the table,
+    /// which is not returned.
     pub fn relocations<'a>(&self, bytes: &'a [u8]) -> error::Result<relocation::Relocations<'a>> {
         let offset = self.pointer_to_relocations as usize;
-        let number = self.number_of_relocations as usize;
-        relocation::Relocations::parse(bytes, offset, number)
+        if self.number_of_relocations != u16::MAX
+            || self.characteristics & IMAGE_SCN_LNK_NRELOC_OVFL == 0
+        {
+            let number = self.number_of_relocations as usize;
+            return relocation::Relocations::parse(bytes, offset, number);
+        }
+
+        // The count is in the `virtual_address` of the first record, and includes that record.
+        let number: u32 = bytes.pread_with(offset, scroll::LE)?;
+        if number == 0 {
+            return Err(Error::Malformed(
+                "Extended relocation count of a section is zero".to_string(),
+            ));
+        }
+        let mut relocations = relocation::Relocations::parse(bytes, offset, number as usize)?;
+        relocations.next();
+        Ok(relocations)
     }
 
     /// Tests if `another_section` on-disk ranges will collide.
@@ -372,5 +392,65 @@ mod tests {
         }
         #[cfg(target_pointer_width = "64")]
         assert!(section.set_name_offset(0x1_000_000_000).is_err());
+    }
+
+    /// A section with `number` relocation records at offset 4, and the bytes that hold them.
+    /// The first record has `count` as its address, the others have their index.
+    fn section_with_relocations(number: u32, count: u32) -> (SectionTable, Vec<u8>) {
+        let mut bytes = vec![0u8; 4];
+        for i in 0..number {
+            let virtual_address = if i == 0 { count } else { i };
+            bytes.extend_from_slice(&virtual_address.to_le_bytes());
+            bytes.extend_from_slice(&7u32.to_le_bytes());
+            bytes.extend_from_slice(&relocation::IMAGE_REL_AMD64_ADDR64.to_le_bytes());
+        }
+        let section = SectionTable {
+            pointer_to_relocations: 4,
+            number_of_relocations: number.try_into().unwrap_or(u16::MAX),
+            characteristics: IMAGE_SCN_LNK_NRELOC_OVFL,
+            ..Default::default()
+        };
+        (section, bytes)
+    }
+
+    #[test]
+    fn extended_relocations() {
+        let (section, bytes) = section_with_relocations(70001, 70001);
+        let relocations: Vec<_> = section.relocations(&bytes).unwrap().collect();
+        assert_eq!(relocations.len(), 70000);
+        for (i, relocation) in relocations.iter().enumerate() {
+            assert_eq!(relocation.virtual_address as usize, i + 1);
+            assert_eq!(relocation.symbol_table_index, 7);
+            assert_eq!(relocation.typ, relocation::IMAGE_REL_AMD64_ADDR64);
+        }
+    }
+
+    #[test]
+    fn extended_relocations_need_flag_and_max_count() {
+        // Exactly 65535 relocations, without the flag.
+        let (mut section, bytes) = section_with_relocations(65535, 0);
+        section.characteristics = 0;
+        let relocations: Vec<_> = section.relocations(&bytes).unwrap().collect();
+        assert_eq!(relocations.len(), 65535);
+        assert_eq!(relocations[0].virtual_address, 0);
+
+        // The flag alone does not change the meaning of the first record.
+        let (section, bytes) = section_with_relocations(3, 0);
+        let relocations: Vec<_> = section.relocations(&bytes).unwrap().collect();
+        assert_eq!(relocations.len(), 3);
+        assert_eq!(relocations[0].virtual_address, 0);
+    }
+
+    #[test]
+    fn extended_relocations_bad_count() {
+        for count in [0, 70002, u32::MAX] {
+            let (section, bytes) = section_with_relocations(70001, count);
+            assert!(section.relocations(&bytes).is_err(), "count {count}");
+        }
+
+        // The first record is out of the file.
+        let (mut section, bytes) = section_with_relocations(70001, 70001);
+        section.pointer_to_relocations = bytes.len() as u32;
+        assert!(section.relocations(&bytes).is_err());
     }
 }

@@ -286,7 +286,10 @@ impl<'a> Relocations<'a> {
     ///
     /// The offset and number of relocations should be from the COFF section header.
     pub fn parse(bytes: &'a [u8], offset: usize, number: usize) -> error::Result<Relocations<'a>> {
-        let relocations = bytes.pread_with(offset, number * COFF_RELOCATION_SIZE)?;
+        let size = number.checked_mul(COFF_RELOCATION_SIZE).ok_or_else(|| {
+            error::Error::Malformed(format!("Too many COFF relocations: {number}"))
+        })?;
+        let relocations = bytes.pread_with(offset, size)?;
         Ok(Relocations {
             offset: 0,
             relocations,

@@ -509,6 +509,22 @@ macro_rules! elf_dyn_std_impl {
                     .expect("PT_DYNAMIC should yield entries");
                 assert_eq!(dyns.len(), 64 / SIZEOF_DYN);
             }
+
+            #[test]
+            fn version_counts_are_not_addresses() {
+                // The first segment of a non-PIE executable is not loaded at address 0.
+                let mut load = <$phdr>::default();
+                load.p_type = crate::elf::program_header::PT_LOAD;
+                load.p_vaddr = 0x40_0000;
+                load.p_memsz = 0x1000;
+                let dyns = [
+                    Dyn { d_tag: DT_VERDEFNUM as _, d_val: 3 },
+                    Dyn { d_tag: DT_VERNEEDNUM as _, d_val: 2 },
+                ];
+                let info = DynamicInfo::new(&dyns, &[load]);
+                assert_eq!(info.verdefnum, 3);
+                assert_eq!(info.verneednum, 2);
+            }
         }
 
         if_alloc! {
@@ -711,7 +727,7 @@ macro_rules! elf_dynamic_info_std_impl {
                         self.jmprel = vm_to_offset(phdrs, dynamic.d_val).unwrap_or(0) as usize
                     } // .rela.plt
                     DT_VERDEF => self.verdef = vm_to_offset(phdrs, dynamic.d_val).unwrap_or(0),
-                    DT_VERDEFNUM => self.verdefnum = vm_to_offset(phdrs, dynamic.d_val).unwrap_or(0),
+                    DT_VERDEFNUM => self.verdefnum = dynamic.d_val as _,
                     DT_VERNEED => self.verneed = vm_to_offset(phdrs, dynamic.d_val).unwrap_or(0),
                     DT_VERNEEDNUM => self.verneednum = dynamic.d_val as _,
                     DT_VERSYM => self.versym = vm_to_offset(phdrs, dynamic.d_val).unwrap_or(0),

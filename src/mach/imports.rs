@@ -311,6 +311,17 @@ impl<'a> BindInterpreter<'a> {
                     let skip_plus_size = skip.checked_add(ctx.size() as u64).ok_or_else(|| {
                         error::Error::Malformed(String::from("bind skip overflows"))
                     })?;
+                    // Each bind fills its own pointer, so a file can't need more imports than
+                    // it has room for pointers. The segment's vmsize, checked below, is read
+                    // from the file as well and can claim any size.
+                    let max_count = (self.data.len() / ctx.size()).saturating_sub(imports.len());
+                    if count > max_count as u64 {
+                        return Err(error::Error::Malformed(format!(
+                            "bind count {} exceeds what a file of {:#x} bytes can hold",
+                            count,
+                            self.data.len()
+                        )));
+                    }
                     // dyld stops at the end of the segment; without a bound a few bytes of
                     // opcode (count = 2^64-1) make us push imports until memory runs out.
                     if let Some(seg) = segments.get(bind_info.seg_index as usize) {
@@ -387,5 +398,33 @@ mod bind_count_tests {
         if let Ok(crate::Object::Mach(crate::mach::Mach::Binary(m))) = crate::Object::parse(data) {
             let _ = m.imports();
         }
+    }
+
+    #[test]
+    fn bind_count_larger_than_the_file_is_an_error() {
+        // arm64 dylib whose segment claims vmsize = u64::MAX, so the segment can't
+        // limit the count of BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB.
+        let mut data = Vec::new();
+        let u32s = |data: &mut Vec<u8>, values: &[u32]| {
+            values.iter().for_each(|v| data.extend(v.to_le_bytes()));
+        };
+        u32s(&mut data, &[0xfeedfacf, 0x0100000c, 0, 6, 2, 120, 0, 0]);
+        u32s(&mut data, &[0x19, 72]); // LC_SEGMENT_64
+        data.extend(b"__DATA\0\0\0\0\0\0\0\0\0\0");
+        u32s(&mut data, &[0, 0, !0, !0, 0, 0, 0, 0, 3, 3, 0, 0]);
+        // LC_DYLD_INFO_ONLY with 32 bytes of bind opcodes at offset 152
+        u32s(
+            &mut data,
+            &[0x80000022, 48, 0, 0, 152, 32, 0, 0, 0, 0, 0, 0],
+        );
+        data.extend([0x10, 0x40, b'a', 0, 0x70, 0]);
+        // count = 1 << 20, skip = 0
+        data.extend([0xc0, 0x80, 0x80, 0x40, 0]);
+        data.resize(184, 0);
+
+        let Ok(crate::mach::Mach::Binary(macho)) = crate::mach::Mach::parse(&data) else {
+            panic!("expected a single-arch binary");
+        };
+        assert!(macho.imports().is_err());
     }
 }

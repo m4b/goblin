@@ -132,7 +132,7 @@ impl<'a> Member<'a> {
             )?;
 
             // adjust the offset and size accordingly
-            if header.size > len {
+            if header.size >= len {
                 *offset = header_offset + SIZEOF_HEADER + len;
                 header.size -= len;
 
@@ -698,5 +698,97 @@ mod tests {
             }
             _ => panic!("Expected a BufferTooShort error but got {:?}", res),
         }
+    }
+
+    fn bsd_member(name_bytes: &[u8], content: &[u8]) -> Vec<u8> {
+        let total_size = name_bytes.len() + content.len();
+        let identifier = format!("#1/{}", name_bytes.len());
+        let mut bytes = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            identifier, 0, 0, 0, 644, total_size
+        )
+        .into_bytes();
+        bytes.extend_from_slice(name_bytes);
+        bytes.extend_from_slice(content);
+        if total_size % 2 == 1 {
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+
+    #[test]
+    fn parse_empty_bsd_member() {
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(bsd_member(b"empty_member_name.txt\0\0\0", b""));
+
+        let archive = Archive::parse(&bytes).expect("parse archive with empty BSD member");
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive.members(), ["empty_member_name.txt"]);
+
+        let member = archive.get("empty_member_name.txt").unwrap();
+        assert_eq!(member.extended_name(), "empty_member_name.txt");
+        assert_eq!(member.size(), 0);
+        assert_eq!(
+            archive.extract("empty_member_name.txt", &bytes).unwrap(),
+            b""
+        );
+    }
+
+    #[test]
+    fn parse_empty_bsd_members_with_following_member() {
+        let mut bytes = MAGIC.to_vec();
+        // Even-length NUL-padded name (24 bytes), empty content
+        bytes.extend(bsd_member(b"empty_member_name.txt\0\0\0", b""));
+        // Odd-length unpadded name (21 bytes) + 1-byte newline padding, empty content
+        bytes.extend(bsd_member(b"empty_odd_member_.txt", b""));
+        // Short name containing space (BSD ar uses #1/4), empty content
+        bytes.extend(bsd_member(b"a b\0", b""));
+        // Non-empty member following empty members
+        bytes.extend(bsd_member(b"second_member_file.txt\0\0", b"hello"));
+
+        let archive = Archive::parse(&bytes).expect("parse multi-member BSD archive");
+        assert_eq!(archive.len(), 4);
+        assert_eq!(
+            archive.members(),
+            [
+                "a b",
+                "empty_member_name.txt",
+                "empty_odd_member_.txt",
+                "second_member_file.txt",
+            ]
+        );
+        assert_eq!(
+            archive.extract("empty_member_name.txt", &bytes).unwrap(),
+            b""
+        );
+        assert_eq!(
+            archive.extract("empty_odd_member_.txt", &bytes).unwrap(),
+            b""
+        );
+        assert_eq!(archive.extract("a b", &bytes).unwrap(), b"");
+        assert_eq!(
+            archive.extract("second_member_file.txt", &bytes).unwrap(),
+            b"hello"
+        );
+    }
+
+    #[test]
+    fn parse_bsd_member_size_smaller_than_name_length_does_not_underflow() {
+        let mut bytes = MAGIC.to_vec();
+        // Header claims #1/24 but file_size is only 10 (< 24); must not underflow.
+        let name = b"truncated_member_name.tx";
+        bytes.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "#1/24", 0, 0, 0, 644, 10
+            )
+            .bytes(),
+        );
+        bytes.extend_from_slice(name);
+
+        let mut offset = SIZEOF_MAGIC;
+        let member = Member::parse(&bytes, &mut offset).expect("should not panic or underflow");
+        assert_eq!(member.extended_name(), "#1/24");
+        assert_eq!(member.size(), 10);
     }
 }

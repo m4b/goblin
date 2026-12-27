@@ -26,7 +26,8 @@ struct BindInformation<'a> {
     symbol_name: &'a str,
     symbol_flags: u8,
     addend: i64,
-    special_dylib: u8, // seeing self = 0 assuming this means the symbol is imported from itself, because its... libSystem.B.dylib?
+    /// Immediate of the last `SET_DYLIB_SPECIAL_IMM`, 0 (self) after an ordinal opcode
+    special_dylib: u8,
     is_lazy: bool,
 }
 
@@ -50,7 +51,7 @@ impl<'a> Default for BindInformation<'a> {
             seg_index: 0,
             seg_offset: 0x0,
             bind_type: 0x0,
-            special_dylib: 1,
+            special_dylib: 0,
             symbol_library_ordinal: 0,
             symbol_name: "",
             symbol_flags: 0,
@@ -103,19 +104,25 @@ impl<'a> Import<'a> {
                 segment.vmaddr + bi.seg_offset,
             )
         };
-        let dylib = libs
-            .get(bi.symbol_library_ordinal as usize)
-            .ok_or_else(|| {
-                error::Error::Malformed(format!(
-                    "bind library ordinal {} out of range ({} libs)",
-                    bi.symbol_library_ordinal,
-                    libs.len()
-                ))
-            })?;
+        // Special lookups do not name a library in `libs`
+        let dylib = match bi.special_dylib {
+            bind_opcodes::BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE => "main-executable",
+            bind_opcodes::BIND_SPECIAL_DYLIB_FLAT_LOOKUP => "flat-lookup",
+            bind_opcodes::BIND_SPECIAL_DYLIB_WEAK_LOOKUP => "weak-lookup",
+            _ => *libs
+                .get(bi.symbol_library_ordinal as usize)
+                .ok_or_else(|| {
+                    error::Error::Malformed(format!(
+                        "bind library ordinal {} out of range ({} libs)",
+                        bi.symbol_library_ordinal,
+                        libs.len()
+                    ))
+                })?,
+        };
         let size = if bi.is_lazy { 8 } else { 0 };
         Ok(Import {
             name: bi.symbol_name,
-            dylib: *dylib,
+            dylib,
             is_lazy: bi.is_lazy,
             offset,
             size,
@@ -213,16 +220,16 @@ impl<'a> BindInterpreter<'a> {
                 BIND_OPCODE_SET_DYLIB_ORDINAL_IMM => {
                     let symbol_library_ordinal = opcode & BIND_IMMEDIATE_MASK;
                     bind_info.symbol_library_ordinal = symbol_library_ordinal;
+                    bind_info.special_dylib = 0;
                 }
                 BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB => {
                     let symbol_library_ordinal = Uleb128::read(&self.data, &mut offset)?;
                     bind_info.symbol_library_ordinal = symbol_library_ordinal as u8;
+                    bind_info.special_dylib = 0;
                 }
                 BIND_OPCODE_SET_DYLIB_SPECIAL_IMM => {
-                    // dyld puts the immediate into the symbol_library_ordinal field...
-                    let special_dylib = opcode & BIND_IMMEDIATE_MASK;
-                    // Printf.printf "special_dylib: 0x%x\n" special_dylib
-                    bind_info.special_dylib = special_dylib;
+                    bind_info.special_dylib = opcode & BIND_IMMEDIATE_MASK;
+                    bind_info.symbol_library_ordinal = 0;
                 }
                 BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM => {
                     let symbol_flags = opcode & BIND_IMMEDIATE_MASK;
@@ -387,5 +394,31 @@ mod bind_count_tests {
         if let Ok(crate::Object::Mach(crate::mach::Mach::Binary(m))) = crate::Object::parse(data) {
             let _ = m.imports();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn special_dylib_replaces_the_previous_ordinal() {
+        // ordinal 1, "_a", bind; flat lookup, "_b", bind; ordinal 1, "_c", bind; done
+        let opcodes = b"\x11\x40_a\0\x70\0\x90\x3e\x40_b\0\x90\x11\x40_c\0\x90\0";
+        let interpreter = BindInterpreter {
+            data: opcodes,
+            location: 0..opcodes.len(),
+            lazy_location: 0..0,
+        };
+        let ctx = container::Ctx::default();
+        let segments = [segment::Segment::new(ctx, &[])];
+        let imports = interpreter
+            .imports(&["self", "libfoo"], &segments, ctx)
+            .unwrap();
+        let dylibs: Vec<_> = imports.iter().map(|i| (i.name, i.dylib)).collect();
+        assert_eq!(
+            dylibs,
+            [("_a", "libfoo"), ("_b", "flat-lookup"), ("_c", "libfoo")]
+        );
     }
 }

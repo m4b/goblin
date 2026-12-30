@@ -516,9 +516,9 @@ if_sylvan! {
     }
 
     fn hash_len(bytes: &[u8], offset: usize, machine: u16, ctx: Ctx) -> error::Result<usize> {
-        // Based on readelf code.
+        // Based on readelf code. The table starts with nbucket and nchain, which are 8 bytes long on these machines.
         let nchain = if (machine == header::EM_FAKE_ALPHA || machine == header::EM_S390) && ctx.container.is_big() {
-            bytes.pread_with::<u64>(offset.saturating_add(4), ctx.le)? as usize
+            bytes.pread_with::<u64>(offset.saturating_add(8), ctx.le)? as usize
         } else {
             bytes.pread_with::<u32>(offset.saturating_add(4), ctx.le)? as usize
         };
@@ -561,6 +561,63 @@ if_sylvan! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal ELF64 shared object whose only hash table is `DT_HASH`, with one symbol, "foo".
+    fn elf64_with_dt_hash(machine: u16, hash_entry_size: usize) -> Vec<u8> {
+        fn put(file: &mut [u8], at: usize, bytes: &[u8]) {
+            file[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut f = vec![0u8; 0x200];
+        put(&mut f, 0, b"\x7fELF\x02\x02\x01"); // 64-bit, big endian
+        put(&mut f, 0x10, &header::ET_DYN.to_be_bytes());
+        put(&mut f, 0x12, &machine.to_be_bytes());
+        put(&mut f, 0x14, &1u32.to_be_bytes());
+        put(&mut f, 0x20, &0x40u64.to_be_bytes()); // e_phoff
+        put(&mut f, 0x34, &[0, 64, 0, 56, 0, 2, 0, 64]); // header sizes and 2 program headers
+        for &(at, p_type, start, size) in &[
+            (0x40, program_header::PT_LOAD, 0u64, 0x200u64),
+            (0x78, program_header::PT_DYNAMIC, 0x100, 0x60),
+        ] {
+            put(&mut f, at, &p_type.to_be_bytes());
+            put(&mut f, at + 4, &program_header::PF_R.to_be_bytes());
+            for (i, value) in [start, start, start, size, size, 8].iter().enumerate() {
+                put(&mut f, at + 8 + 8 * i, &value.to_be_bytes());
+            }
+        }
+        let dynamic = [
+            (dynamic::DT_HASH, 0x160u64),
+            (dynamic::DT_SYMTAB, 0x190),
+            (dynamic::DT_STRTAB, 0x1c0),
+            (dynamic::DT_STRSZ, 5),
+            (dynamic::DT_SYMENT, 24),
+            (dynamic::DT_NULL, 0),
+        ];
+        for (i, (tag, value)) in dynamic.iter().enumerate() {
+            put(&mut f, 0x100 + 16 * i, &tag.to_be_bytes());
+            put(&mut f, 0x108 + 16 * i, &value.to_be_bytes());
+        }
+        // nbucket, nchain, 1 bucket, 2 chain entries
+        for (i, value) in [1u64, 2, 1, 0, 0].iter().enumerate() {
+            let bytes = value.to_be_bytes();
+            let at = 0x160 + hash_entry_size * i;
+            put(&mut f, at, &bytes[8 - hash_entry_size..]);
+        }
+        put(&mut f, 0x1a8, &1u32.to_be_bytes()); // symbol 1: st_name, st_info, st_other, st_shndx
+        put(&mut f, 0x1ac, &[0x12, 0, 0, 1]);
+        put(&mut f, 0x1c0, b"\0foo\0");
+        f
+    }
+
+    #[test]
+    fn dt_hash_symbol_count() {
+        for &(machine, hash_entry_size) in &[(header::EM_S390, 8), (header::EM_PPC64, 4)] {
+            let bytes = elf64_with_dt_hash(machine, hash_entry_size);
+            let elf = Elf::parse(&bytes).unwrap();
+            assert_eq!(elf.dynsyms.len(), 2, "e_machine {}", machine);
+            let symbol = elf.dynsyms.get(1).unwrap();
+            assert_eq!(elf.dynstrtab.get_at(symbol.st_name), Some("foo"));
+        }
+    }
 
     #[test]
     fn parse_crt1_64bit() {

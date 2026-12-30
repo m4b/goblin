@@ -517,6 +517,8 @@ pub struct CoffHeader {
     /// * [`COFF_MACHINE_X86_64`],
     /// * [`COFF_MACHINE_ARM`],
     /// * [`COFF_MACHINE_ARM64`],
+    /// * [`COFF_MACHINE_ARM64EC`],
+    /// * [`COFF_MACHINE_ARM64X`],
     /// * [`COFF_MACHINE_ARMNT`],
     /// * [`COFF_MACHINE_EBC`],
     /// * [`COFF_MACHINE_X86`],
@@ -650,6 +652,18 @@ pub const COFF_MACHINE_ARM: u16 = 0x1c0;
 /// One of the possible values for [`CoffHeader::machine`].
 #[doc(alias("IMAGE_FILE_MACHINE_ARM64"))]
 pub const COFF_MACHINE_ARM64: u16 = 0xaa64;
+
+/// ARM64 code using the x64-compatible ABI.
+///
+/// One of the possible values for [`CoffHeader::machine`].
+#[doc(alias("IMAGE_FILE_MACHINE_ARM64EC"))]
+pub const COFF_MACHINE_ARM64EC: u16 = 0xa641;
+
+/// Hybrid image containing native ARM64 and ARM64EC code.
+///
+/// One of the possible values for [`CoffHeader::machine`].
+#[doc(alias("IMAGE_FILE_MACHINE_ARM64X"))]
+pub const COFF_MACHINE_ARM64X: u16 = 0xa64e;
 
 /// ARM Thumb-2 little endian.
 ///
@@ -1396,6 +1410,8 @@ pub fn machine_to_str(machine: u16) -> &'static str {
         COFF_MACHINE_X86_64 => "X86_64",
         COFF_MACHINE_ARM => "ARM",
         COFF_MACHINE_ARM64 => "ARM64",
+        COFF_MACHINE_ARM64EC => "ARM64EC",
+        COFF_MACHINE_ARM64X => "ARM64X",
         COFF_MACHINE_ARMNT => "ARM_NT",
         COFF_MACHINE_EBC => "EBC",
         // This is an outlier. In the C header, it's IMAGE_FILE_MACHINE_I386

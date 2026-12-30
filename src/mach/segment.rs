@@ -36,7 +36,12 @@ impl<'a> Iterator for RelocationIterator<'a> {
             self.count += 1;
             match self.data.gread_with(&mut self.offset, self.ctx) {
                 Ok(res) => Some(Ok(res)),
-                Err(e) => Some(Err(e.into())),
+                Err(e) => {
+                    // `nreloc` is untrusted and not checked against the data length: stop
+                    // after the first error instead of yielding one per claimed relocation.
+                    self.count = self.nrelocs;
+                    Some(Err(e.into()))
+                }
             }
         }
     }
@@ -641,5 +646,25 @@ mod section_iter_tests {
         let items: Vec<_> = it.collect();
         assert_eq!(items.len(), 1);
         assert!(items[0].is_err());
+    }
+}
+
+#[cfg(test)]
+mod relocation_iter_tests {
+    use super::*;
+
+    #[test]
+    fn relocation_iterator_stops_after_first_error() {
+        // Data for two relocations and a half, but the section claims far more.
+        let data = [0u8; 20];
+        let section = Section {
+            nreloc: 0x0600_0000,
+            ..Default::default()
+        };
+        let items: Vec<_> = section
+            .iter_relocations(&data, container::Ctx::default())
+            .collect();
+        assert_eq!(items.len(), 3);
+        assert!(items[0].is_ok() && items[1].is_ok() && items[2].is_err());
     }
 }

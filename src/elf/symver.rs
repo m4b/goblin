@@ -372,6 +372,7 @@ impl<'a> IntoIterator for &'_ VerdefSection<'a> {
 }
 
 /// Iterator over the [`Verdef`] entries from the [`SHT_GNU_VERDEF`] section.
+#[derive(Clone)]
 pub struct VerdefIter<'a> {
     bytes: &'a [u8],
     count: usize,
@@ -442,8 +443,10 @@ impl<'a> Iterator for VerdefIter<'a> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.count - self.index;
-        (0, Some(len))
+        // `count` comes from the file and iteration can stop early on a
+        // malformed entry, so count the entries that will actually be yielded.
+        let len = self.clone().count();
+        (len, Some(len))
     }
 }
 
@@ -499,6 +502,7 @@ impl<'a> IntoIterator for &'_ Verdef<'a> {
 }
 
 /// Iterator over the [`Verdaux`] entries for an specific [`Verdef`] entry.
+#[derive(Clone)]
 pub struct VerdauxIter<'a> {
     bytes: &'a [u8],
     count: u16,
@@ -544,8 +548,10 @@ impl<'a> Iterator for VerdauxIter<'a> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = usize::from(self.count - self.index);
-        (0, Some(len))
+        // `count` comes from the file and iteration can stop early on a
+        // malformed entry, so count the entries that will actually be yielded.
+        let len = self.clone().count();
+        (len, Some(len))
     }
 }
 
@@ -626,6 +632,7 @@ impl<'a> IntoIterator for &'_ VerneedSection<'a> {
 }
 
 /// Iterator over the [`Verneed`] entries from the [`SHT_GNU_VERNEED`] section.
+#[derive(Clone)]
 pub struct VerneedIter<'a> {
     bytes: &'a [u8],
     count: usize,
@@ -692,8 +699,10 @@ impl<'a> Iterator for VerneedIter<'a> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.count - self.index;
-        (0, Some(len))
+        // `count` comes from the file and iteration can stop early on a
+        // malformed entry, so count the entries that will actually be yielded.
+        let len = self.clone().count();
+        (len, Some(len))
     }
 }
 
@@ -747,6 +756,7 @@ impl<'a> IntoIterator for &'_ Verneed<'a> {
 }
 
 /// Iterator over the [`Vernaux`] entries for an specific [`Verneed`] entry.
+#[derive(Clone)]
 pub struct VernauxIter<'a> {
     bytes: &'a [u8],
     count: u16,
@@ -800,8 +810,10 @@ impl<'a> Iterator for VernauxIter<'a> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = usize::from(self.count - self.index);
-        (0, Some(len))
+        // `count` comes from the file and iteration can stop early on a
+        // malformed entry, so count the entries that will actually be yielded.
+        let len = self.clone().count();
+        (len, Some(len))
     }
 }
 

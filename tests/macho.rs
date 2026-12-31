@@ -687,3 +687,19 @@ fn reexport_lib_ordinal_oob() {
         Err(goblin::error::Error::Malformed(_))
     ));
 }
+
+#[test]
+fn debug_shows_subtype_and_capabilities_separately() {
+    let arch = fat::FatArch {
+        cpusubtype: 0x8000_0003,
+        ..Default::default()
+    };
+    let header = header::Header {
+        cpusubtype: arch.cpusubtype,
+        ..Default::default()
+    };
+    for debug in [format!("{arch:?}"), format!("{header:?}")] {
+        assert!(debug.contains("cpusubtype: 0x3"), "{debug}");
+        assert!(debug.contains("cpu_caps: 0x80"), "{debug}");
+    }
+}

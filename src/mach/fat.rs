@@ -78,7 +78,8 @@ impl fmt::Debug for FatArch {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         fmt.debug_struct("FatArch")
             .field("cputype", &self.cputype())
-            .field("cmdsize", &self.cpusubtype())
+            .field("cpusubtype", &format_args!("0x{:x}", self.cpusubtype()))
+            .field("cpu_caps", &format_args!("0x{:x}", self.cpu_caps()))
             .field("offset", &format_args!("{:#x}", &self.offset))
             .field("size", &self.size)
             .field("align", &self.align)

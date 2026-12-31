@@ -259,6 +259,7 @@ impl fmt::Debug for Header {
             .field("magic", &format_args!("0x{:x}", self.magic))
             .field("cputype", &self.cputype())
             .field("cpusubtype", &format_args!("0x{:x}", self.cpusubtype()))
+            .field("cpu_caps", &format_args!("0x{:x}", self.cpu_caps()))
             .field("filetype", &filetype_to_str(self.filetype))
             .field("ncmds", &self.ncmds)
             .field("sizeofcmds", &self.sizeofcmds)

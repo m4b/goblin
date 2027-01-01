@@ -133,11 +133,23 @@ impl From<Section> for Section32 {
     }
 }
 
+/// Shows a name as a string, or as its raw bytes if it isn't valid UTF-8.
+struct DebugName<'a>(&'a [u8; 16]);
+
+impl<'a> fmt::Debug for DebugName<'a> {
+    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+        match self.0.pread::<&str>(0) {
+            Ok(name) => fmt::Debug::fmt(name, fmt),
+            Err(_) => fmt::Debug::fmt(self.0, fmt),
+        }
+    }
+}
+
 impl fmt::Debug for Section {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         fmt.debug_struct("Section")
-            .field("sectname", &self.name().unwrap())
-            .field("segname", &self.segname().unwrap())
+            .field("sectname", &DebugName(&self.sectname))
+            .field("segname", &DebugName(&self.segname))
             .field("addr", &self.addr)
             .field("size", &self.size)
             .field("offset", &self.offset)
@@ -364,7 +376,7 @@ impl<'a> fmt::Debug for Segment<'a> {
         fmt.debug_struct("Segment")
             .field("cmd", &self.cmd)
             .field("cmdsize", &self.cmdsize)
-            .field("segname", &self.segname.pread::<&str>(0).unwrap())
+            .field("segname", &DebugName(&self.segname))
             .field("vmaddr", &self.vmaddr)
             .field("vmsize", &self.vmsize)
             .field("fileoff", &self.fileoff)

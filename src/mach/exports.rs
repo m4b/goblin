@@ -190,19 +190,6 @@ pub struct ExportTrie<'a> {
 }
 
 impl<'a> ExportTrie<'a> {
-    #[inline]
-    fn walk_nodes(
-        &self,
-        libs: &[&'a str],
-        branches: Vec<(String, usize)>,
-        acc: &mut Vec<Export<'a>>,
-    ) -> error::Result<()> {
-        for (symbol, next_node) in branches {
-            self.walk_trie(libs, symbol, next_node, acc)?;
-        }
-        Ok(())
-    }
-
     // current_symbol can be a str iiuc
     fn walk_branches(
         &self,
@@ -237,6 +224,7 @@ impl<'a> ExportTrie<'a> {
         libs: &[&'a str],
         current_symbol: String,
         start: usize,
+        nodes: &mut Vec<(String, usize)>,
         exports: &mut Vec<Export<'a>>,
     ) -> error::Result<()> {
         if start < self.location.end {
@@ -249,7 +237,8 @@ impl<'a> ExportTrie<'a> {
                 let nbranches = Uleb128::read(&self.data, &mut offset)? as usize;
                 //println!("\t@ {:#x} BRAN {}", *offset, nbranches);
                 let branches = self.walk_branches(nbranches, current_symbol, offset)?;
-                self.walk_nodes(libs, branches, exports)
+                nodes.extend(branches.into_iter().rev());
+                Ok(())
             } else {
                 // terminal node, but the tricky part is that they can have children...
                 let pos = offset;
@@ -277,7 +266,8 @@ impl<'a> ExportTrie<'a> {
                     // more branches to walk
                     let branches =
                         self.walk_branches(nchildren, current_symbol, *children_start)?;
-                    self.walk_nodes(libs, branches, exports)
+                    nodes.extend(branches.into_iter().rev());
+                    Ok(())
                 }
             }
         } else {
@@ -306,10 +296,25 @@ impl<'a> ExportTrie<'a> {
 
     /// Walk the export trie for symbols exported by this binary, using the provided `libs` to resolve re-exports
     pub fn exports(&self, libs: &[&'a str]) -> error::Result<Vec<Export<'a>>> {
-        let offset = self.location.start;
-        let current_symbol = String::new();
         let mut exports = Vec::new();
-        self.walk_trie(libs, current_symbol, offset, &mut exports)?;
+        if self.location.is_empty() {
+            return Ok(exports);
+        }
+        let mut nodes = Vec::new();
+        nodes.push((String::new(), self.location.start));
+        let mut remaining = self.location.end - self.location.start;
+        while let Some((symbol, offset)) = nodes.pop() {
+            if offset >= self.location.end {
+                continue;
+            }
+            if remaining == 0 {
+                return Err(error::Error::Malformed(String::from(
+                    "export trie traversal exceeds byte length",
+                )));
+            }
+            remaining -= 1;
+            self.walk_trie(libs, symbol, offset, &mut nodes, &mut exports)?;
+        }
         Ok(exports)
     }
 

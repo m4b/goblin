@@ -22,7 +22,7 @@ pub struct ClrData<'a> {
     pub storage_header: StorageHeader,
     /// The metadata header (aka Storage Header) from [`Cor20Header::metadata`].
     pub metadata_header: StorageSignature<'a>,
-    /// The raw bytes of [`Cor20Header::metadata`].
+    /// The raw bytes of [`Cor20Header::metadata`], starting right after [`ClrData::storage_header`].
     pub metadata_data: &'a [u8],
     /// How many bytes ([`ClrData::storage_header`] + [`ClrData::metadata_header`]) were skipped in [`ClrData::metadata_data`] prologue.
     pub offset_of_metadata: usize,
@@ -109,7 +109,15 @@ impl<'a> ClrData<'a> {
                 "COR20 metadata offset ({offset:#x}) out of bounds"
             )));
         }
-        let metadata_data = bytes.pread_with::<&[u8]>(0, cor20_header.metadata.size as usize)?;
+        let metadata_size = (cor20_header.metadata.size as usize)
+            .checked_sub(offset_of_metadata)
+            .ok_or_else(|| {
+                error::Error::Malformed(format!(
+                    "COR20 metadata size ({:#x}) is less than the size of its headers ({:#x})",
+                    cor20_header.metadata.size, offset_of_metadata
+                ))
+            })?;
+        let metadata_data = bytes.pread_with::<&[u8]>(offset, metadata_size)?;
 
         Ok(Self {
             signature,
@@ -413,7 +421,7 @@ pub struct StorageHeader {
 /// metadata or other data specific to the .NET assembly structure.
 #[derive(Debug, PartialEq, Copy, Clone, Default)]
 pub struct StorageStream<'a> {
-    /// Indicates the offset, in bytes, from the beginning of the file to this stream.
+    /// Indicates the offset, in bytes, from the beginning of [`Cor20Header::metadata`] to this stream.
     pub offset: u32,
     /// Indicates the size of this stream, in bytes.
     pub size: u32,
@@ -501,6 +509,12 @@ mod tests {
         0x00,
     ];
 
+    /// A .NET assembly with 5 metadata streams.
+    const DOTNET_DLL: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/bins/pe/System.Xml.XDocument.dll"
+    ));
+
     #[test]
     fn parse_clr_sections() {
         let storage_header = StorageHeader {
@@ -559,5 +573,56 @@ mod tests {
                 name: "#Blob"
             })
         );
+    }
+
+    #[test]
+    fn parse_clr_sections_from_pe() {
+        let pe = crate::pe::PE::parse(DOTNET_DLL).unwrap();
+        let clr = pe.clr_data.unwrap();
+        let sections = clr
+            .sections()
+            .map(|x| x.map(|x| (x.name, x.offset, x.size)))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            sections,
+            [
+                ("#~", 0x6c, 0x2f0),
+                ("#Strings", 0x35c, 0x3a4),
+                ("#US", 0x700, 0x4),
+                ("#GUID", 0x704, 0x10),
+                ("#Blob", 0x714, 0x238),
+            ]
+        );
+        assert_eq!(
+            clr.mvid().unwrap(),
+            Some(
+                &[
+                    0xc4, 0x1a, 0x30, 0xbc, 0x17, 0xcb, 0xd7, 0x42, 0xb4, 0x0f, 0x37, 0xd4, 0x93,
+                    0xe5, 0xaa, 0x1b,
+                ][..]
+            )
+        );
+    }
+
+    #[test]
+    fn metadata_smaller_than_its_headers() {
+        /// File offset of the size in [`Cor20Header::metadata`]
+        const METADATA_SIZE_OFFSET: usize = 0x214;
+
+        let mut bytes = DOTNET_DLL.to_vec();
+        let size = bytes
+            .pread_with::<u32>(METADATA_SIZE_OFFSET, scroll::LE)
+            .unwrap();
+        let clr = crate::pe::PE::parse(DOTNET_DLL).unwrap().clr_data.unwrap();
+        assert_eq!(size, clr.cor20_header.metadata.size);
+
+        let headers_size = clr.offset_of_metadata as u32;
+        for (size, is_ok) in [(headers_size, true), (headers_size - 1, false)] {
+            bytes
+                .pwrite_with(size, METADATA_SIZE_OFFSET, scroll::LE)
+                .unwrap();
+            assert_eq!(crate::pe::PE::parse(&bytes).is_ok(), is_ok);
+        }
     }
 }

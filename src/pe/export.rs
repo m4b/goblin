@@ -271,6 +271,7 @@ impl<'a> Reexport<'a> {
 #[derive(Debug, Default)]
 /// An exported symbol in this binary, contains synthetic data (name offset, etc., are computed)
 pub struct Export<'a> {
+    /// The name of this export, or `None` if it is exported by ordinal only
     pub name: Option<&'a str>,
     pub offset: Option<usize>,
     pub rva: usize,
@@ -412,6 +413,42 @@ impl<'a> Export<'a> {
             }
         }
 
+        // Functions exported by ordinal only are in the address table, but have no entry in the
+        // name pointer table.
+        let mut has_name = vec![false; addresses.len()];
+        for &ordinal in ordinals.iter().take(pointers.len()) {
+            if let Some(has_name) = has_name.get_mut(ordinal as usize) {
+                *has_name = true;
+            }
+        }
+        for (address, has_name) in addresses.iter().zip(has_name) {
+            if has_name {
+                continue;
+            }
+            let (rva, reexport) = match *address {
+                // Unused ordinals have a zero address
+                ExportAddressTableEntry::ExportRVA(0) => continue,
+                ExportAddressTableEntry::ExportRVA(rva) => (rva as usize, None),
+                ExportAddressTableEntry::ForwarderRVA(rva) => {
+                    let rva = rva as usize;
+                    let reexport = utils::find_offset(rva, sections, file_alignment, opts)
+                        .and_then(|offset| Reexport::parse(bytes, offset).ok());
+                    // Malformed forwarders are skipped, like those with a name above
+                    if reexport.is_none() {
+                        continue;
+                    }
+                    (rva, reexport)
+                }
+            };
+            exports.push(Export {
+                name: None,
+                offset: utils::find_offset(rva, sections, file_alignment, opts),
+                rva,
+                size: 0,
+                reexport,
+            });
+        }
+
         // TODO: sort + compute size
         Ok(exports)
     }
@@ -529,5 +566,107 @@ mod tests {
         assert_eq!(data_dir.export_address_table_rva, 0x10e0);
         assert_eq!(data_dir.name_pointer_rva, 0x0);
         assert_eq!(data_dir.ordinal_table_rva, 0x1100);
+    }
+
+    /// Checks the exports of an export directory at RVA 0x1000 with the given address table.
+    /// `names` are pairs of a name and an index into that table. The strings of `forwarders` start
+    /// at RVA 0x1100 and are 0x10 bytes apart.
+    fn check_exports(
+        addresses: &[u32],
+        names: &[(&str, u16)],
+        forwarders: &[&str],
+        check: impl Fn(&[Export]),
+    ) {
+        const RVA: u32 = 0x1000;
+        let mut bytes = vec![0u8; 0x200];
+        let directory = ExportDirectoryTable {
+            ordinal_base: 1,
+            address_table_entries: addresses.len() as u32,
+            number_of_name_pointers: names.len() as u32,
+            export_address_table_rva: RVA + 0x40,
+            name_pointer_rva: RVA + 0x80,
+            ordinal_table_rva: RVA + 0xa0,
+            ..Default::default()
+        };
+        bytes.pwrite_with(directory, 0, scroll::LE).unwrap();
+        for (i, &address) in addresses.iter().enumerate() {
+            let offset = 0x40 + i * 4;
+            bytes.pwrite_with(address, offset, scroll::LE).unwrap();
+        }
+        for (i, &(name, index)) in names.iter().enumerate() {
+            let offset = 0xc0 + i * 0x10;
+            let rva = RVA + offset as u32;
+            bytes.pwrite_with(rva, 0x80 + i * 4, scroll::LE).unwrap();
+            bytes.pwrite_with(index, 0xa0 + i * 2, scroll::LE).unwrap();
+            bytes.pwrite(name, offset).unwrap();
+        }
+        for (i, &forwarder) in forwarders.iter().enumerate() {
+            bytes.pwrite(forwarder, 0x100 + i * 0x10).unwrap();
+        }
+
+        let sections = [section_table::SectionTable {
+            virtual_address: RVA,
+            virtual_size: 0x200,
+            size_of_raw_data: 0x200,
+            ..Default::default()
+        }];
+        let data_directory = DataDirectory {
+            virtual_address: RVA,
+            size: 0x200,
+        };
+        let export_data = ExportData::parse(&bytes, data_directory, &sections, 0x200).unwrap();
+        check(&Export::parse(&bytes, &export_data, &sections, 0x200).unwrap());
+    }
+
+    #[test]
+    fn parse_exports_without_names() {
+        check_exports(&[0x2000, 0x2010], &[], &[], |exports| {
+            let exports: Vec<_> = exports.iter().map(|e| (e.name, e.rva)).collect();
+            assert_eq!(exports, [(None, 0x2000), (None, 0x2010)]);
+        });
+    }
+
+    #[test]
+    fn parse_exports_with_some_names() {
+        // The second ordinal is unused, and the third one has two names
+        let addresses = [0x2000, 0, 0x2010, 0x2020];
+        let names = [("a", 2), ("b", 2)];
+        check_exports(&addresses, &names, &[], |exports| {
+            let exports: Vec<_> = exports.iter().map(|e| (e.name, e.rva)).collect();
+            assert_eq!(
+                exports,
+                [
+                    (Some("a"), 0x2010),
+                    (Some("b"), 0x2010),
+                    (None, 0x2000),
+                    (None, 0x2020),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn parse_reexports_without_names() {
+        // The last forwarder is malformed
+        let forwarders = ["lib.func", "lib.#7", "lib"];
+        check_exports(&[0x1100, 0x1110, 0x1120], &[], &forwarders, |exports| {
+            assert_eq!(exports.len(), 2);
+            assert_eq!((exports[0].name, exports[0].offset), (None, Some(0x100)));
+            assert!(matches!(
+                exports[0].reexport,
+                Some(Reexport::DLLName {
+                    export: "func",
+                    lib: "lib"
+                })
+            ));
+            assert_eq!((exports[1].name, exports[1].offset), (None, Some(0x110)));
+            assert!(matches!(
+                exports[1].reexport,
+                Some(Reexport::DLLOrdinal {
+                    ordinal: 7,
+                    lib: "lib"
+                })
+            ));
+        });
     }
 }

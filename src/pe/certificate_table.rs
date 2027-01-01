@@ -139,8 +139,8 @@ impl<'a> ctx::TryIntoCtx<scroll::Endian> for &AttributeCertificate<'a> {
         bytes.gwrite_with(self.length, offset, ctx)?;
         bytes.gwrite_with(self.revision as u16, offset, ctx)?;
         bytes.gwrite_with(self.certificate_type as u16, offset, ctx)?;
-        // Extend by zero the buffer until it is aligned on a quadword (16 bytes).
-        let maybe_certificate_padding = pad(self.certificate.len(), Some(16usize));
+        // Pad with zeros to an 8-byte (quadword) boundary.
+        let maybe_certificate_padding = pad(self.certificate.len(), Some(8usize));
         bytes.gwrite(self.certificate, offset)?;
         if let Some(cert_padding) = maybe_certificate_padding {
             bytes.gwrite(&cert_padding[..], offset)?;
@@ -185,4 +185,66 @@ pub(crate) fn enumerate_certificates(
     }
 
     Ok(attrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_pads_to_8_byte_quadword_boundary() {
+        let cert_8 = AttributeCertificate {
+            length: 16,
+            revision: AttributeCertificateRevision::Revision2_0,
+            certificate_type: AttributeCertificateType::PkcsSignedData,
+            certificate: &[1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let mut buf = [0xffu8; 16];
+        let written = buf.pwrite_with(&cert_8, 0, scroll::LE).unwrap();
+        assert_eq!(written, 16);
+
+        let cert_4 = AttributeCertificate {
+            length: 12,
+            revision: AttributeCertificateRevision::Revision2_0,
+            certificate_type: AttributeCertificateType::PkcsSignedData,
+            certificate: &[0xaa, 0xbb, 0xcc, 0xdd],
+        };
+        let mut buf = [0xffu8; 16];
+        let written = buf.pwrite_with(&cert_4, 0, scroll::LE).unwrap();
+        assert_eq!(written, 16);
+        assert_eq!(&buf[12..16], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn write_and_parse_multiple_certificates_round_trip() {
+        let cert1 = AttributeCertificate {
+            length: 12,
+            revision: AttributeCertificateRevision::Revision2_0,
+            certificate_type: AttributeCertificateType::PkcsSignedData,
+            certificate: &[0x11, 0x22, 0x33, 0x44],
+        };
+        let cert2 = AttributeCertificate {
+            length: 16,
+            revision: AttributeCertificateRevision::Revision2_0,
+            certificate_type: AttributeCertificateType::PkcsSignedData,
+            certificate: &[0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc],
+        };
+
+        let mut table = [0u8; 32];
+        let mut offset = 0;
+        table.gwrite_with(&cert1, &mut offset, scroll::LE).unwrap();
+        table.gwrite_with(&cert2, &mut offset, scroll::LE).unwrap();
+        assert_eq!(offset, 32);
+
+        let parsed = enumerate_certificates(&table, 0, 32).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].length, cert1.length);
+        assert_eq!(parsed[0].revision, cert1.revision);
+        assert_eq!(parsed[0].certificate_type, cert1.certificate_type);
+        assert_eq!(parsed[0].certificate, cert1.certificate);
+        assert_eq!(parsed[1].length, cert2.length);
+        assert_eq!(parsed[1].revision, cert2.revision);
+        assert_eq!(parsed[1].certificate_type, cert2.certificate_type);
+        assert_eq!(parsed[1].certificate, cert2.certificate);
+    }
 }

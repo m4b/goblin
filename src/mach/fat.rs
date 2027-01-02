@@ -13,12 +13,14 @@ use scroll::{Pread, Pwrite, SizeWith};
 
 pub const FAT_MAGIC: u32 = 0xcafe_babe;
 pub const FAT_CIGAM: u32 = 0xbeba_feca;
+/// The magic number of a fat binary whose architecture headers are [`FatArch64`]
+pub const FAT_MAGIC_64: u32 = 0xcafe_babf;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pread, Pwrite, SizeWith)]
 /// The Mach-o `FatHeader` always has its data bigendian
 pub struct FatHeader {
-    /// The magic number, `cafebabe`
+    /// The magic number, `cafebabe` or `cafebabf`
     pub magic: u32,
     /// How many fat architecture headers there are
     pub nfat_arch: u32,
@@ -128,5 +130,51 @@ impl FatArch {
     pub fn parse(bytes: &[u8], offset: usize) -> error::Result<Self> {
         let arch = bytes.pread_with::<FatArch>(offset, scroll::BE)?;
         Ok(arch)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pread, Pwrite, SizeWith)]
+/// The architecture header of a 64-bit Mach-o fat binary ([`FAT_MAGIC_64`]), always bigendian
+pub struct FatArch64 {
+    /// What kind of CPU this binary is
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    /// Where in the fat binary it starts
+    pub offset: u64,
+    /// How big the binary is
+    pub size: u64,
+    pub align: u32,
+    pub reserved: u32,
+}
+
+pub const SIZEOF_FAT_ARCH_64: usize = 32;
+
+impl FatArch64 {
+    /// Parse a `FatArch64` header from `bytes` at `offset`
+    pub fn parse(bytes: &[u8], offset: usize) -> error::Result<Self> {
+        let arch = bytes.pread_with::<FatArch64>(offset, scroll::BE)?;
+        Ok(arch)
+    }
+}
+
+impl TryFrom<FatArch64> for FatArch {
+    type Error = error::Error;
+
+    /// Fails if the offset or the size does not fit in 32 bits
+    fn try_from(arch: FatArch64) -> error::Result<Self> {
+        match (u32::try_from(arch.offset), u32::try_from(arch.size)) {
+            (Ok(offset), Ok(size)) => Ok(FatArch {
+                cputype: arch.cputype,
+                cpusubtype: arch.cpusubtype,
+                offset,
+                size,
+                align: arch.align,
+            }),
+            _ => Err(error::Error::Malformed(format!(
+                "fat architecture at offset {:#x} with size {:#x} does not fit in 32 bits",
+                arch.offset, arch.size
+            ))),
+        }
     }
 }

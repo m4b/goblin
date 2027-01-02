@@ -578,11 +578,66 @@ fn relocations() {
     assert_eq!(reloc.is_extern(), true);
 }
 
+/// A 64-bit universal binary with one arm64 slice
+fn fat_64(offset: u64, slice: &[u8]) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&fat::FAT_MAGIC_64.to_be_bytes());
+    data.extend_from_slice(&1u32.to_be_bytes()); // num arches
+    data.extend_from_slice(&0x0100_000c_u32.to_be_bytes()); // cpu type
+    data.extend_from_slice(&0u32.to_be_bytes()); // cpu subtype
+    data.extend_from_slice(&offset.to_be_bytes());
+    data.extend_from_slice(&(slice.len() as u64).to_be_bytes());
+    data.extend_from_slice(&14u32.to_be_bytes()); // align
+    data.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    data.resize(0x4000, 0);
+    data.extend_from_slice(slice);
+    data
+}
+
+#[test]
+fn parse_fat_64() {
+    let data = fat_64(0x4000, &DEADBEEF_MACH_64);
+
+    let hint = peek_bytes(data[..16].try_into().unwrap()).unwrap();
+    assert!(matches!(hint, goblin::Hint::MachFat(1)));
+
+    let Mach::Fat(multi) = Mach::parse(&data).unwrap() else {
+        panic!("got mach binary from fat");
+    };
+    let arches = multi.arches().unwrap();
+    assert_eq!(arches.len(), 1);
+    assert_eq!(arches[0].cputype(), 0x0100_000c);
+    assert_eq!(arches[0].offset, 0x4000);
+    assert_eq!(arches[0].size as usize, DEADBEEF_MACH_64.len());
+    assert_eq!(arches[0].align, 14);
+    assert!(matches!(multi.get(0), Ok(SingleArch::MachO(_))));
+    assert!(matches!(
+        multi.into_iter().next(),
+        Some(Ok(SingleArch::MachO(_)))
+    ));
+}
+
+#[test]
+fn fat_64_offset_over_4_gib() {
+    let data = fat_64(0x1_0000_4000, &DEADBEEF_MACH_64);
+    let multi = MultiArch::new(&data).unwrap();
+    assert!(multi.arches().is_err());
+    assert!(multi.get(0).is_err());
+}
+
+#[test]
+fn multi_arch_bad_magic() {
+    assert!(matches!(
+        MultiArch::new(&DEADBEEF_MACH_64),
+        Err(goblin::error::Error::BadMagic(_))
+    ));
+}
+
 #[test]
 fn fat_mach_overflow() {
     // See https://github.com/getsentry/symbolic/pull/497
     let data = [
-        0xbe, 0xba, 0xfe, 0xca, // magic cafebabe
+        0xca, 0xfe, 0xba, 0xbe, // magic cafebabe
         0x00, 0x00, 0x00, 0x01, // num arches = 1
         0x00, 0x00, 0x00, 0x00, // cpu type
         0x00, 0x00, 0x00, 0x00, // cpu subtype

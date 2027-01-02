@@ -332,7 +332,32 @@ impl<'a> MachO<'a> {
 pub struct MultiArch<'a> {
     data: &'a [u8],
     start: usize,
+    is_64: bool,
     pub narches: usize,
+}
+
+/// The size of an architecture header in a fat container
+fn sizeof_fat_arch(is_64: bool) -> usize {
+    if is_64 {
+        fat::SIZEOF_FAT_ARCH_64
+    } else {
+        fat::SIZEOF_FAT_ARCH
+    }
+}
+
+/// Read the architecture header at `index` of a fat container
+fn read_fat_arch(
+    data: &[u8],
+    start: usize,
+    index: usize,
+    is_64: bool,
+) -> error::Result<fat::FatArch> {
+    let offset = (index * sizeof_fat_arch(is_64)) + start;
+    if is_64 {
+        fat::FatArch64::parse(data, offset)?.try_into()
+    } else {
+        fat::FatArch::parse(data, offset)
+    }
 }
 
 /// Iterator over the fat architecture headers in a `MultiArch` container
@@ -341,6 +366,7 @@ pub struct FatArchIterator<'a> {
     data: &'a [u8],
     narches: usize,
     start: usize,
+    is_64: bool,
 }
 
 /// A single architecture froma multi architecture binary container
@@ -358,11 +384,7 @@ impl<'a> Iterator for FatArchIterator<'a> {
         if self.index >= self.narches {
             None
         } else {
-            let offset = (self.index * fat::SIZEOF_FAT_ARCH) + self.start;
-            let arch = self
-                .data
-                .pread_with::<fat::FatArch>(offset, scroll::BE)
-                .map_err(core::convert::Into::into);
+            let arch = read_fat_arch(self.data, self.start, self.index, self.is_64);
             self.index += 1;
             Some(arch)
         }
@@ -375,6 +397,7 @@ pub struct SingleArchIterator<'a> {
     data: &'a [u8],
     narches: usize,
     start: usize,
+    is_64: bool,
 }
 
 pub fn peek_bytes(bytes: &[u8; 16]) -> error::Result<crate::Hint> {
@@ -396,7 +419,7 @@ pub fn peek_bytes(bytes: &[u8; 16]) -> error::Result<crate::Hint> {
                     )))
                 }
             }
-            fat::FAT_MAGIC => {
+            fat::FAT_MAGIC | fat::FAT_MAGIC_64 => {
                 // should probably verify this is always Big Endian...
                 let narchitectures = bytes.pread_with::<u32>(4, BE)? as usize;
                 Ok(crate::Hint::MachFat(narchitectures))
@@ -433,14 +456,13 @@ impl<'a> Iterator for SingleArchIterator<'a> {
             None
         } else {
             let index = self.index;
-            let offset = (index * fat::SIZEOF_FAT_ARCH) + self.start;
             self.index += 1;
-            match self.data.pread_with::<fat::FatArch>(offset, scroll::BE) {
+            match read_fat_arch(self.data, self.start, index, self.is_64) {
                 Ok(arch) => {
                     let bytes = arch.slice(self.data);
                     Some(extract_multi_entry(bytes))
                 }
-                Err(e) => Some(Err(e.into())),
+                Err(e) => Some(Err(e)),
             }
         }
     }
@@ -455,6 +477,7 @@ impl<'a, 'b> IntoIterator for &'b MultiArch<'a> {
             data: self.data,
             narches: self.narches,
             start: self.start,
+            is_64: self.is_64,
         }
     }
 }
@@ -463,9 +486,15 @@ impl<'a> MultiArch<'a> {
     /// Lazily construct `Self`
     pub fn new(bytes: &'a [u8]) -> error::Result<Self> {
         let header = fat::FatHeader::parse(bytes)?;
+        let is_64 = match header.magic {
+            fat::FAT_MAGIC => false,
+            fat::FAT_MAGIC_64 => true,
+            magic => return Err(error::Error::BadMagic(u64::from(magic))),
+        };
         Ok(MultiArch {
             data: bytes,
             start: fat::SIZEOF_FAT_HEADER,
+            is_64,
             narches: header.nfat_arch as usize,
         })
     }
@@ -476,11 +505,12 @@ impl<'a> MultiArch<'a> {
             data: self.data,
             narches: self.narches,
             start: self.start,
+            is_64: self.is_64,
         }
     }
     /// Return all the architectures in this binary
     pub fn arches(&self) -> error::Result<Vec<fat::FatArch>> {
-        if self.narches > self.data.len() / fat::SIZEOF_FAT_ARCH {
+        if self.narches > self.data.len() / sizeof_fat_arch(self.is_64) {
             return Err(error::Error::BufferTooShort(self.narches, "arches"));
         }
 
@@ -498,8 +528,7 @@ impl<'a> MultiArch<'a> {
                 index, self.narches
             )));
         }
-        let offset = (index * fat::SIZEOF_FAT_ARCH) + self.start;
-        let arch = self.data.pread_with::<fat::FatArch>(offset, scroll::BE)?;
+        let arch = read_fat_arch(self.data, self.start, index, self.is_64)?;
         let bytes = arch.slice(self.data);
         extract_multi_entry(bytes)
     }
@@ -571,7 +600,7 @@ impl<'a> Mach<'a> {
         }
         let magic = peek(&bytes, 0)?;
         match magic {
-            fat::FAT_MAGIC => {
+            fat::FAT_MAGIC | fat::FAT_MAGIC_64 => {
                 let multi = MultiArch::new(bytes)?;
                 Ok(Mach::Fat(multi))
             }

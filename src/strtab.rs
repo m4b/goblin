@@ -75,6 +75,11 @@ impl<'a> Strtab<'a> {
             Some(get_str(offset, self.bytes, self.delim).unwrap())
         }
     }
+
+    #[cfg(any(feature = "elf32", feature = "elf64"))]
+    pub(crate) fn get_str_opt(&self, offset: usize) -> Option<&'a str> {
+        get_str(offset, self.bytes, self.delim).ok()
+    }
     #[cfg(feature = "alloc")]
     /// Parses a `Strtab` from `bytes` at `offset` with `len` size as the backing string table, using `delim` as the delimiter.
     ///

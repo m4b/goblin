@@ -483,16 +483,32 @@ if_sylvan! {
     }
 
     fn gnu_hash_len(bytes: &[u8], offset: usize, ctx: Ctx) -> error::Result<usize> {
+        let overflow = || error::Error::Malformed("DT_GNU_HASH offset overflow".into());
         let buckets_num = bytes.pread_with::<u32>(offset, ctx.le)? as usize;
-        let min_chain = bytes.pread_with::<u32>(offset + 4, ctx.le)? as usize;
-        let bloom_size = bytes.pread_with::<u32>(offset + 8, ctx.le)? as usize;
+        let min_chain = bytes.pread_with::<u32>(offset.checked_add(4).ok_or_else(overflow)?, ctx.le)? as usize;
+        let bloom_size = bytes.pread_with::<u32>(offset.checked_add(8).ok_or_else(overflow)?, ctx.le)? as usize;
         // We could handle min_chain==0 if we really had to, but it shouldn't happen.
         if buckets_num == 0 || min_chain == 0 || bloom_size == 0 {
             return Err(error::Error::Malformed(format!("Invalid DT_GNU_HASH: buckets_num={} min_chain={} bloom_size={}",
                                                        buckets_num, min_chain, bloom_size)));
         }
         // Find the last bucket.
-        let buckets_offset = offset + 16 + bloom_size * if ctx.container.is_big() { 8 } else { 4 };
+        let bloom_bytes = bloom_size
+            .checked_mul(if ctx.container.is_big() { 8 } else { 4 })
+            .ok_or_else(overflow)?;
+        let buckets_offset = offset
+            .checked_add(16)
+            .and_then(|o| o.checked_add(bloom_bytes))
+            .ok_or_else(overflow)?;
+        let buckets_bytes = buckets_num.checked_mul(4).ok_or_else(overflow)?;
+        let buckets_end = buckets_offset.checked_add(buckets_bytes).ok_or_else(overflow)?;
+        if buckets_end > bytes.len() {
+            return Err(error::Error::Malformed(format!(
+                "Invalid DT_GNU_HASH: buckets table extends past end of file ({} > {})",
+                buckets_end,
+                bytes.len()
+            )));
+        }
         let mut max_chain = 0;
         for bucket in 0..buckets_num {
             let chain = bytes.pread_with::<u32>(buckets_offset + bucket * 4, ctx.le)? as usize;
@@ -504,11 +520,12 @@ if_sylvan! {
             return Ok(0);
         }
         // Find the last chain within the bucket.
-        let mut chain_offset = buckets_offset + buckets_num * 4 + (max_chain - min_chain) * 4;
+        let chain_delta = (max_chain - min_chain).checked_mul(4).ok_or_else(overflow)?;
+        let mut chain_offset = buckets_end.checked_add(chain_delta).ok_or_else(overflow)?;
         loop {
             let hash = bytes.pread_with::<u32>(chain_offset, ctx.le)?;
-            max_chain += 1;
-            chain_offset += 4;
+            max_chain = max_chain.checked_add(1).ok_or_else(overflow)?;
+            chain_offset = chain_offset.checked_add(4).ok_or_else(overflow)?;
             if hash & 1 != 0 {
                 return Ok(max_chain);
             }
@@ -626,5 +643,27 @@ mod tests {
         use crate::elf::*;
 
         fn f(_: SectionHeader) {}
+    }
+
+    #[test]
+    fn gnu_hash_len_checked_arithmetic() {
+        let ctx64 = Ctx::new(Container::Big, scroll::Endian::Little);
+        let ctx32 = Ctx::new(Container::Little, scroll::Endian::Little);
+
+        assert!(gnu_hash_len(&[0u8; 32], usize::MAX - 2, ctx64).is_err());
+
+        let mut huge_buckets = [0u8; 32];
+        huge_buckets[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        huge_buckets[4..8].copy_from_slice(&1u32.to_le_bytes());
+        huge_buckets[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(gnu_hash_len(&huge_buckets, 0, ctx64).is_err());
+        assert!(gnu_hash_len(&huge_buckets, 0, ctx32).is_err());
+
+        let mut huge_bloom = [0u8; 32];
+        huge_bloom[0..4].copy_from_slice(&1u32.to_le_bytes());
+        huge_bloom[4..8].copy_from_slice(&1u32.to_le_bytes());
+        huge_bloom[8..12].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+        assert!(gnu_hash_len(&huge_bloom, 0, ctx64).is_err());
+        assert!(gnu_hash_len(&huge_bloom, 0, ctx32).is_err());
     }
 }

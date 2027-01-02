@@ -41,6 +41,128 @@ mod tests {
         assert_eq!(hash("syscall"), 0xbac2_12a0);
         assert_eq!(hash("flapenguin.me"), 0x8ae9_f18e);
     }
+
+    #[cfg(all(feature = "elf64", feature = "elf32"))]
+    #[test]
+    fn test_gnu_hash_zero_buckets_rejected() {
+        use crate::elf::sym::Sym;
+        use crate::elf32::gnu_hash::GnuHash as GnuHash32;
+        use crate::elf64::gnu_hash::GnuHash as GnuHash64;
+        use crate::strtab::Strtab;
+
+        #[repr(C, align(8))]
+        struct Aligned<const N: usize>([u8; N]);
+
+        let syms = [Sym {
+            st_name: 0,
+            st_info: 0,
+            st_other: 0,
+            st_shndx: 0,
+            st_value: 0,
+            st_size: 0,
+        }];
+        let strtab = Strtab::new(b"\0", 0);
+
+        let mut buf64 = Aligned([0u8; 28]);
+        buf64.0[0..4].copy_from_slice(&0u32.to_ne_bytes());
+        buf64.0[4..8].copy_from_slice(&0u32.to_ne_bytes());
+        buf64.0[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        buf64.0[12..16].copy_from_slice(&0u32.to_ne_bytes());
+        buf64.0[16..24].copy_from_slice(&u64::MAX.to_ne_bytes());
+        buf64.0[24..28].copy_from_slice(&1u32.to_ne_bytes());
+
+        assert!(unsafe { GnuHash64::from_raw_table(&buf64.0, &syms) }.is_err());
+
+        let mut buf32 = Aligned([0u8; 24]);
+        buf32.0[0..4].copy_from_slice(&0u32.to_ne_bytes());
+        buf32.0[4..8].copy_from_slice(&0u32.to_ne_bytes());
+        buf32.0[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        buf32.0[12..16].copy_from_slice(&0u32.to_ne_bytes());
+        buf32.0[16..20].copy_from_slice(&u32::MAX.to_ne_bytes());
+        buf32.0[20..24].copy_from_slice(&1u32.to_ne_bytes());
+
+        assert!(unsafe { GnuHash32::from_raw_table(&buf32.0, &syms) }.is_err());
+        let _ = strtab;
+    }
+
+    #[cfg(all(feature = "elf64", feature = "elf32"))]
+    #[test]
+    fn test_gnu_hash_large_shift2_no_panic() {
+        use crate::elf::sym::Sym;
+        use crate::elf32::gnu_hash::GnuHash as GnuHash32;
+        use crate::elf64::gnu_hash::GnuHash as GnuHash64;
+        use crate::strtab::Strtab;
+
+        #[repr(C, align(8))]
+        struct Aligned<const N: usize>([u8; N]);
+
+        let syms = [Sym {
+            st_name: 1,
+            st_info: 0,
+            st_other: 0,
+            st_shndx: 0,
+            st_value: 0,
+            st_size: 0,
+        }];
+        let strtab = Strtab::new(b"\0printf\0", 0);
+
+        let mut buf64 = Aligned([0u8; 32]);
+        buf64.0[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        buf64.0[4..8].copy_from_slice(&0u32.to_ne_bytes());
+        buf64.0[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        buf64.0[12..16].copy_from_slice(&32u32.to_ne_bytes());
+        buf64.0[16..24].copy_from_slice(&u64::MAX.to_ne_bytes());
+        buf64.0[24..28].copy_from_slice(&0u32.to_ne_bytes());
+        buf64.0[28..32].copy_from_slice(&(hash("printf") | 1).to_ne_bytes());
+
+        let gh64 = unsafe { GnuHash64::from_raw_table(&buf64.0, &syms) }.unwrap();
+        assert!(gh64.find("printf", &strtab).is_none());
+
+        let mut buf32 = Aligned([0u8; 28]);
+        buf32.0[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        buf32.0[4..8].copy_from_slice(&0u32.to_ne_bytes());
+        buf32.0[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        buf32.0[12..16].copy_from_slice(&64u32.to_ne_bytes());
+        buf32.0[16..20].copy_from_slice(&u32::MAX.to_ne_bytes());
+        buf32.0[20..24].copy_from_slice(&0u32.to_ne_bytes());
+        buf32.0[24..28].copy_from_slice(&(hash("printf") | 1).to_ne_bytes());
+
+        let gh32 = unsafe { GnuHash32::from_raw_table(&buf32.0, &syms) }.unwrap();
+        assert!(gh32.find("printf", &strtab).is_none());
+    }
+
+    #[cfg(feature = "elf64")]
+    #[test]
+    fn test_gnu_hash_oob_strtab_name_no_panic() {
+        use crate::elf::sym::Sym;
+        use crate::elf64::gnu_hash::GnuHash as GnuHash64;
+        use crate::strtab::Strtab;
+
+        #[repr(C, align(8))]
+        struct Aligned<const N: usize>([u8; N]);
+
+        let syms = [Sym {
+            st_name: 9999,
+            st_info: 0,
+            st_other: 0,
+            st_shndx: 0,
+            st_value: 0,
+            st_size: 0,
+        }];
+        let strtab = Strtab::new(b"\0printf\0", 0);
+
+        let mut buf64 = Aligned([0u8; 32]);
+        buf64.0[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        buf64.0[4..8].copy_from_slice(&0u32.to_ne_bytes());
+        buf64.0[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        buf64.0[12..16].copy_from_slice(&6u32.to_ne_bytes());
+        buf64.0[16..24].copy_from_slice(&u64::MAX.to_ne_bytes());
+        buf64.0[24..28].copy_from_slice(&0u32.to_ne_bytes());
+        buf64.0[28..32].copy_from_slice(&(hash("printf") | 1).to_ne_bytes());
+
+        let gh64 = unsafe { GnuHash64::from_raw_table(&buf64.0, &syms) }.unwrap();
+        assert!(gh64.find("printf", &strtab).is_none());
+    }
 }
 
 macro_rules! elf_gnu_hash_impl {
@@ -110,6 +232,10 @@ macro_rules! elf_gnu_hash_impl {
                     let [nbuckets, symindex, maskwords, shift2] =
                         (hashtab.as_ptr() as *const u32 as *const [u32; 4]).read();
 
+                    if nbuckets == 0 {
+                        return Err("nbuckets must be greater than zero");
+                    }
+
                     if !maskwords.is_power_of_two() {
                         return Err("maskwords must be a power of two");
                     }
@@ -160,6 +286,9 @@ macro_rules! elf_gnu_hash_impl {
             #[cold]
             fn lookup(&self, symbol: &str, hash: u32, dynstrtab: &Strtab) -> Option<&'a Sym> {
                 const MASK_LOWEST_BIT: u32 = 0xffff_fffe;
+                if self.buckets.is_empty() {
+                    return None;
+                }
                 let bucket = self.buckets[hash as usize % self.buckets.len()];
 
                 // Empty hash chain, symbol not present
@@ -173,7 +302,7 @@ macro_rules! elf_gnu_hash_impl {
                 let dynsyms = &self.dynsyms.get((bucket as usize)..)?;
                 for (hash2, symb) in chains.iter().zip(dynsyms.iter()) {
                     if (hash == (hash2 & MASK_LOWEST_BIT))
-                        && (symbol == &dynstrtab[symb.st_name as usize])
+                        && (dynstrtab.get_str_opt(symb.st_name as usize) == Some(symbol))
                     {
                         return Some(symb);
                     }
@@ -189,7 +318,10 @@ macro_rules! elf_gnu_hash_impl {
             #[inline]
             fn check_maybe_match(&self, hash: u32) -> bool {
                 const MASK: u32 = ELFCLASS_BITS - 1;
-                let hash2 = hash >> self.shift2;
+                let hash2 = match hash.checked_shr(self.shift2) {
+                    Some(h) => h,
+                    None => return false,
+                };
                 // `x & (N - 1)` is equivalent to `x % N` iff `N = 2^y`.
                 let bitmask: $IntTy = 1 << (hash & (MASK)) | 1 << (hash2 & MASK);
                 let bloom_idx = (hash / ELFCLASS_BITS) & (self.bloom_filter.len() as u32 - 1);

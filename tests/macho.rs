@@ -626,6 +626,57 @@ fn fat_64_offset_over_4_gib() {
 }
 
 #[test]
+fn fat_64_size_over_4_gib() {
+    let mut data = fat_64(0x4000, &DEADBEEF_MACH_64);
+    data[24..32].copy_from_slice(&0x1_0000_0000_u64.to_be_bytes()); // size
+    let multi = MultiArch::new(&data).unwrap();
+    assert!(matches!(
+        multi.arches(),
+        Err(goblin::error::Error::Malformed(_))
+    ));
+}
+
+#[test]
+fn fat_64_second_arch_uses_32_byte_stride() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&fat::FAT_MAGIC_64.to_be_bytes());
+    data.extend_from_slice(&2u32.to_be_bytes()); // num arches
+    for (cputype, offset) in [(0x0100_0007_u32, 0x4000_u64), (0x0100_000c, 0x8000)] {
+        data.extend_from_slice(&cputype.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes()); // cpu subtype
+        data.extend_from_slice(&offset.to_be_bytes());
+        data.extend_from_slice(&(DEADBEEF_MACH_64.len() as u64).to_be_bytes());
+        data.extend_from_slice(&14u32.to_be_bytes()); // align
+        data.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    }
+    data.resize(0x4000, 0);
+    data.extend_from_slice(&DEADBEEF_MACH_64);
+    data.resize(0x8000, 0);
+    data.extend_from_slice(&DEADBEEF_MACH_64);
+
+    let multi = MultiArch::new(&data).unwrap();
+    let arches = multi.arches().unwrap();
+    assert_eq!(arches.len(), 2);
+    assert_eq!(arches[1].cputype(), 0x0100_000c);
+    assert_eq!(arches[1].offset, 0x8000);
+    assert_eq!(arches[1].size as usize, DEADBEEF_MACH_64.len());
+    assert!(matches!(multi.get(1), Ok(SingleArch::MachO(_))));
+}
+
+#[test]
+fn fat_64_narches_bounded_by_32_byte_records() {
+    // enough room for this many 20-byte records, not for 32-byte ones
+    let mut data = fat_64(0x4000, &DEADBEEF_MACH_64);
+    let narches = (data.len() / fat::SIZEOF_FAT_ARCH_64 + 1) as u32;
+    data[4..8].copy_from_slice(&narches.to_be_bytes());
+    let multi = MultiArch::new(&data).unwrap();
+    assert!(matches!(
+        multi.arches(),
+        Err(goblin::error::Error::BufferTooShort(_, "arches"))
+    ));
+}
+
+#[test]
 fn multi_arch_bad_magic() {
     assert!(matches!(
         MultiArch::new(&DEADBEEF_MACH_64),

@@ -187,7 +187,10 @@ impl<'a> DebugData<'a> {
             };
 
         // Ensure that the offset and size do not exceed the length of the bytes slice
-        let available_size = if offset + dd.size as usize > bytes.len() {
+        let available_size = if offset
+            .checked_add(dd.size as usize)
+            .is_none_or(|end| end > bytes.len())
+        {
             let remaining_bytes = bytes.len().saturating_sub(offset);
             Err(error::Error::Malformed(format!(
                 "ImageDebugDirectory offset {:#x} and size {:#x} exceeds the bounds of the bytes size {:#x}. \
@@ -380,10 +383,7 @@ impl<'a> CodeviewPDB70DebugInfo<'a> {
             false => idd.address_of_raw_data as usize,
         };
 
-        // calculate how long the eventual filename will be, which doubles as a check of the record size
-        let filename_length = idd.size_of_data as isize - 24;
-        if filename_length < 0 {
-            // the record is too short to be plausible
+        if idd.size_of_data < 4 {
             return Err(error::Error::Malformed(format!(
                 "ImageDebugDirectory size of data seems wrong: {:?}",
                 idd.size_of_data
@@ -393,19 +393,35 @@ impl<'a> CodeviewPDB70DebugInfo<'a> {
                 "ImageDebugDirectory size of data seems wrong",
             );
         }
-        let filename_length = filename_length as usize;
 
-        // check the codeview signature
+        // check the codeview signature before checking the PDB 7.0 header size
         let codeview_signature: u32 = bytes.gread_with(&mut offset, scroll::LE)?;
         if codeview_signature != CODEVIEW_PDB70_MAGIC {
             return Ok(None);
         }
 
+        // calculate how long the eventual filename will be, which doubles as a check of the record size
+        let Some(filename_length) = idd.size_of_data.checked_sub(24) else {
+            // the record is too short to be plausible
+            return Err(error::Error::Malformed(format!(
+                "ImageDebugDirectory size of data seems wrong: {:?}",
+                idd.size_of_data
+            )))
+            .or_permissive_and_default(
+                opts.parse_mode.is_permissive(),
+                "ImageDebugDirectory size of data seems wrong",
+            );
+        };
+        let filename_length = filename_length as usize;
+
         // read the rest
         let mut signature: [u8; 16] = [0; 16];
         signature.copy_from_slice(bytes.gread_with(&mut offset, 16)?);
         let age: u32 = bytes.gread_with(&mut offset, scroll::LE)?;
-        if let Some(filename) = bytes.get(offset..offset + filename_length) {
+        if let Some(filename) = offset
+            .checked_add(filename_length)
+            .and_then(|end| bytes.get(offset..end))
+        {
             Ok(Some(CodeviewPDB70DebugInfo {
                 codeview_signature,
                 signature,
@@ -495,10 +511,7 @@ impl<'a> CodeviewPDB20DebugInfo<'a> {
             false => idd.address_of_raw_data as usize,
         };
 
-        // calculate how long the eventual filename will be, which doubles as a check of the record size
-        let filename_length = idd.size_of_data as isize - 16;
-        if filename_length < 0 {
-            // the record is too short to be plausible
+        if idd.size_of_data < 4 {
             return Err(error::Error::Malformed(format!(
                 "ImageDebugDirectory size of data seems wrong: {:?}",
                 idd.size_of_data
@@ -508,19 +521,36 @@ impl<'a> CodeviewPDB20DebugInfo<'a> {
                 "ImageDebugDirectory size of data seems wrong",
             );
         }
-        let filename_length = filename_length as usize;
 
-        // check the codeview signature
+        // check the codeview signature before checking the PDB 2.0 header size
         let codeview_signature: u32 = bytes.gread_with(&mut offset, scroll::LE)?;
         if codeview_signature != CODEVIEW_PDB20_MAGIC {
             return Ok(None);
         }
+
+        // calculate how long the eventual filename will be, which doubles as a check of the record size
+        let Some(filename_length) = idd.size_of_data.checked_sub(16) else {
+            // the record is too short to be plausible
+            return Err(error::Error::Malformed(format!(
+                "ImageDebugDirectory size of data seems wrong: {:?}",
+                idd.size_of_data
+            )))
+            .or_permissive_and_default(
+                opts.parse_mode.is_permissive(),
+                "ImageDebugDirectory size of data seems wrong",
+            );
+        };
+        let filename_length = filename_length as usize;
+
         let codeview_offset: u32 = bytes.gread_with(&mut offset, scroll::LE)?;
 
         // read the rest
         let signature: u32 = bytes.gread_with(&mut offset, scroll::LE)?;
         let age: u32 = bytes.gread_with(&mut offset, scroll::LE)?;
-        if let Some(filename) = bytes.get(offset..offset + filename_length) {
+        if let Some(filename) = offset
+            .checked_add(filename_length)
+            .and_then(|end| bytes.get(offset..end))
+        {
             Ok(Some(CodeviewPDB20DebugInfo {
                 codeview_signature,
                 codeview_offset,
@@ -581,7 +611,10 @@ impl<'a> ReproInfo<'a> {
         // MSVC(link.exe) produces 32-byte data
         if idd.size_of_data > 0 {
             let length: u32 = bytes.gread_with(&mut offset, scroll::LE)?;
-            if let Some(buffer) = bytes.get(offset..offset + length as usize) {
+            if let Some(buffer) = offset
+                .checked_add(length as usize)
+                .and_then(|end| bytes.get(offset..end))
+            {
                 Ok(Self::Buffer { length, buffer })
             } else {
                 Err(error::Error::Malformed(format!(
@@ -863,13 +896,17 @@ impl FusedIterator for POGOEntryIterator<'_> {}
 #[cfg(test)]
 mod tests {
     use super::{
-        CODEVIEW_PDB70_MAGIC, ExDllCharacteristicsInfo, IMAGE_DEBUG_POGO_SIGNATURE_LTCG,
-        IMAGE_DEBUG_TYPE_CODEVIEW, IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS, IMAGE_DEBUG_TYPE_ILTCG,
-        IMAGE_DEBUG_TYPE_POGO, IMAGE_DEBUG_TYPE_REPRO, IMAGE_DEBUG_TYPE_VC_FEATURE,
+        CODEVIEW_CV50_MAGIC, CODEVIEW_PDB20_MAGIC, CODEVIEW_PDB70_MAGIC, CodeviewPDB20DebugInfo,
+        CodeviewPDB70DebugInfo, DebugData, ExDllCharacteristicsInfo, IMAGE_DEBUG_DIRECTORY_SIZE,
+        IMAGE_DEBUG_POGO_SIGNATURE_LTCG, IMAGE_DEBUG_TYPE_CODEVIEW,
+        IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS, IMAGE_DEBUG_TYPE_ILTCG, IMAGE_DEBUG_TYPE_POGO,
+        IMAGE_DEBUG_TYPE_REPRO, IMAGE_DEBUG_TYPE_VC_FEATURE,
         IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT, IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT_STRICT_MODE,
         ImageDebugDirectory, POGO_SIGNATURE_SIZE, POGOEntryIterator, POGOInfoEntry, ReproInfo,
         VCFeatureInfo,
     };
+    use crate::pe::{data_directories, options, section_table};
+    use scroll::Pwrite;
 
     const NO_DEBUG_DIRECTORIES_BIN: &[u8] =
         include_bytes!("../../tests/bins/pe/no_debug_directories.exe.bin");
@@ -1175,5 +1212,137 @@ mod tests {
             assert!(results.last().unwrap().is_err());
             assert!(entries.next().is_none());
         }
+    }
+
+    fn build_codeview_debug_image(
+        payload: &[u8],
+        size_of_data: u32,
+    ) -> (
+        Vec<u8>,
+        data_directories::DataDirectory,
+        Vec<section_table::SectionTable>,
+    ) {
+        let payload_offset = IMAGE_DEBUG_DIRECTORY_SIZE as u32;
+        let idd = ImageDebugDirectory {
+            data_type: IMAGE_DEBUG_TYPE_CODEVIEW,
+            size_of_data,
+            address_of_raw_data: 0x1000 + payload_offset,
+            pointer_to_raw_data: payload_offset,
+            ..Default::default()
+        };
+        let mut bytes = vec![0u8; IMAGE_DEBUG_DIRECTORY_SIZE + payload.len()];
+        bytes.pwrite_with(idd, 0, scroll::LE).unwrap();
+        bytes[IMAGE_DEBUG_DIRECTORY_SIZE..].copy_from_slice(payload);
+
+        let section = section_table::SectionTable {
+            virtual_address: 0x1000,
+            virtual_size: bytes.len() as u32,
+            pointer_to_raw_data: 0,
+            size_of_raw_data: bytes.len() as u32,
+            ..Default::default()
+        };
+
+        let dd = data_directories::DataDirectory {
+            virtual_address: 0x1000,
+            size: IMAGE_DEBUG_DIRECTORY_SIZE as u32,
+        };
+        (bytes, dd, vec![section])
+    }
+
+    #[test]
+    fn parse_debug_codeview_pdb20_short_filename() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&CODEVIEW_PDB20_MAGIC.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(b"a.pdb\0");
+        assert_eq!(payload.len(), 22);
+
+        let (bytes, dd, sections) = build_codeview_debug_image(&payload, payload.len() as u32);
+        let debug_data = DebugData::parse(&bytes, dd, &sections, 0x200)
+            .expect("valid PDB 2.0 record with filename shorter than 8 bytes should parse");
+
+        assert_eq!(debug_data.codeview_pdb70_debug_info, None);
+        assert_eq!(
+            debug_data.codeview_pdb20_debug_info,
+            Some(CodeviewPDB20DebugInfo {
+                codeview_signature: CODEVIEW_PDB20_MAGIC,
+                codeview_offset: 0,
+                signature: 0x1234_5678,
+                age: 2,
+                filename: b"a.pdb\0",
+            })
+        );
+    }
+
+    #[test]
+    fn parse_debug_codeview_other_magic_short_record() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&CODEVIEW_CV50_MAGIC.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 8]);
+
+        let (bytes, dd, sections) = build_codeview_debug_image(&payload, payload.len() as u32);
+        let debug_data = DebugData::parse(&bytes, dd, &sections, 0x200)
+            .expect("unsupported CodeView magic with short size_of_data should be ignored");
+
+        assert_eq!(debug_data.codeview_pdb70_debug_info, None);
+        assert_eq!(debug_data.codeview_pdb20_debug_info, None);
+    }
+
+    #[test]
+    fn parse_debug_codeview_truncated_and_oversized_records() {
+        let permissive =
+            options::ParseOptions::default().with_parse_mode(options::ParseMode::Permissive);
+
+        let mut short_rsds = vec![0u8; 20];
+        short_rsds[..4].copy_from_slice(&CODEVIEW_PDB70_MAGIC.to_le_bytes());
+        let idd_rsds = ImageDebugDirectory {
+            data_type: IMAGE_DEBUG_TYPE_CODEVIEW,
+            size_of_data: 20,
+            pointer_to_raw_data: 0,
+            ..Default::default()
+        };
+        assert!(CodeviewPDB70DebugInfo::parse(&short_rsds, &idd_rsds).is_err());
+        assert_eq!(
+            CodeviewPDB70DebugInfo::parse_with_opts(&short_rsds, &idd_rsds, &permissive).unwrap(),
+            None
+        );
+
+        let mut short_nb10 = vec![0u8; 12];
+        short_nb10[..4].copy_from_slice(&CODEVIEW_PDB20_MAGIC.to_le_bytes());
+        let idd_nb10 = ImageDebugDirectory {
+            data_type: IMAGE_DEBUG_TYPE_CODEVIEW,
+            size_of_data: 12,
+            pointer_to_raw_data: 0,
+            ..Default::default()
+        };
+        assert!(CodeviewPDB20DebugInfo::parse(&short_nb10, &idd_nb10).is_err());
+        assert_eq!(
+            CodeviewPDB20DebugInfo::parse_with_opts(&short_nb10, &idd_nb10, &permissive).unwrap(),
+            None
+        );
+
+        let idd_tiny = ImageDebugDirectory {
+            data_type: IMAGE_DEBUG_TYPE_CODEVIEW,
+            size_of_data: 2,
+            pointer_to_raw_data: 0,
+            ..Default::default()
+        };
+        assert!(CodeviewPDB70DebugInfo::parse(&short_rsds, &idd_tiny).is_err());
+        assert_eq!(
+            CodeviewPDB70DebugInfo::parse_with_opts(&short_rsds, &idd_tiny, &permissive).unwrap(),
+            None
+        );
+
+        let mut huge_rsds = vec![0u8; 24];
+        huge_rsds[..4].copy_from_slice(&CODEVIEW_PDB70_MAGIC.to_le_bytes());
+        let idd_huge = ImageDebugDirectory {
+            data_type: IMAGE_DEBUG_TYPE_CODEVIEW,
+            size_of_data: u32::MAX,
+            pointer_to_raw_data: 0,
+            ..Default::default()
+        };
+        assert!(CodeviewPDB70DebugInfo::parse(&huge_rsds, &idd_huge).is_err());
     }
 }
